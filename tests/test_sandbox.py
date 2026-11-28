@@ -1,6 +1,9 @@
+import asyncio
 import json
 import os
+import shutil
 import stat
+import subprocess
 import pytest
 
 from app.config import get_settings
@@ -88,8 +91,24 @@ def test_bwrap_f5_allowlist_mounts_exclude_history_and_db(sandbox_env):
     assert "jetbox_summaries_proto.pb" not in joined
 
 
+def test_settings_reject_invalid_sandbox_backend(sandbox_env, monkeypatch):
+    monkeypatch.setenv("SANDBOX_BACKEND", "unsupported")
+    with pytest.raises(ValueError, match="SANDBOX_BACKEND"):
+        get_settings()
+
+
 @pytest.mark.asyncio
 async def test_bwrap_f5_runtime_history_is_unreadable(sandbox_env):
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        pytest.skip("bwrap is not installed")
+    try:
+        probe = subprocess.run([bwrap, "--ro-bind", "/", "/", "true"], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        pytest.skip(f"bwrap runtime probe could not run: {exc}")
+    if probe.returncode != 0:
+        pytest.skip(f"bwrap runtime probe failed: {probe.stderr.decode(errors='replace').strip()}")
+
     job = create_job("agy", "Check F5 file visibility", db_path=sandbox_env["db_path"])
     claimed = claim_next_job(db_path=sandbox_env["db_path"])
 
@@ -134,7 +153,7 @@ def test_bwrap_f6_egress_restrict_unshare_net(sandbox_env, monkeypatch):
 def test_openshell_backend_wrap_and_fail_closed(sandbox_env, monkeypatch, tmp_path):
     monkeypatch.setenv("SANDBOX_BACKEND", "openshell")
     monkeypatch.setenv("OPENSHELL_IMAGE", "agent-api-sandbox:test")
-    monkeypatch.setenv("OPENSHELL_POLICY_PATH", "./policies/openshell-policy.yaml")
+    monkeypatch.delenv("OPENSHELL_POLICY_PATH", raising=False)
 
     ws = os.path.join(sandbox_env["work_root"], "job-os-123")
     os.makedirs(ws, exist_ok=True)
@@ -180,7 +199,9 @@ def test_openshell_backend_wrap_and_fail_closed(sandbox_env, monkeypatch, tmp_pa
     assert len(wrapped[wrapped.index("--name") + 1]) <= 19
     assert "--no-tty" in wrapped
     assert wrapped[wrapped.index("--from") + 1] == "agent-api-sandbox:test"
-    assert wrapped[wrapped.index("--policy") + 1].endswith("policies/openshell-policy.yaml")
+    assert wrapped[wrapped.index("--policy") + 1] == os.path.join(
+        sandbox_env["home"], ".config", "openshell", "agent-api-policy.yaml"
+    )
 
     # Verify full UUID job_id also respects OpenShell's 19-char max sandbox name limit
     uuid_name = sanitize_sandbox_name("e0bc8888-7606-442d-93bd-a2ee5ca9da12", ws)
@@ -259,3 +280,30 @@ async def test_openshell_cleanup_on_finish_and_timeout(sandbox_env, monkeypatch,
     calls_after = log_file.read_text().splitlines()
     expected_name2 = sanitize_sandbox_name(job2["id"], "")
     assert any(f"sandbox delete {expected_name2}" in c for c in calls_after)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hang", [False, True])
+async def test_openshell_delete_failure_is_reported_and_process_reaped(
+    sandbox_env, monkeypatch, caplog, hang
+):
+    backend = OpenShellBackend(get_settings())
+    monkeypatch.setattr("app.sandbox.shutil.which", lambda _: "/usr/bin/python3")
+    real_spawn = asyncio.create_subprocess_exec
+    real_wait_for = asyncio.wait_for
+    command = "import time; time.sleep(30)" if hang else "import sys; sys.exit('delete rejected')"
+    children = []
+
+    async def spawn(*args, **kwargs):
+        child = await real_spawn(args[0], "-c", command, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr("app.sandbox.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr(
+        "app.sandbox.asyncio.wait_for", lambda coro, timeout: real_wait_for(coro, 0.1 if hang else 5)
+    )
+    await backend.cleanup_job("cleanup-test")
+
+    assert children[0].returncode == (-9 if hang else 1)
+    assert ("timed out" if hang else "exited with code 1: delete rejected") in caplog.text
