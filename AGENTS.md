@@ -28,7 +28,7 @@ untrusted.**
 | `app/sessions.py` | Warm multi-turn session runtime, stream-json drivers, FIFO lock, idle reaper |
 | `app/db.py` | SQLite access. Every job query must be scoped — see Invariants |
 | `app/static/dashboard.html` | Unauthenticated monitoring page |
-| `policies/openshell-policy.yaml` | Declarative NVIDIA OpenShell Landlock filesystem & TLS egress allowlist policy |
+| `policies/openshell-policy.yaml.tmpl` | Declarative NVIDIA OpenShell Landlock filesystem & TLS egress allowlist policy |
 | `Dockerfile.sandbox` | Self-contained OpenShell sandbox container image (`agy` + `claude` via official installers) |
 | `scripts/setup-openshell.sh` | Provisions the OpenShell CLI/gateway and builds `agent-api-sandbox:latest` |
 | `scripts/session-cli` | Stateful Python stdlib CLI & interactive REPL for `/v1/sessions` |
@@ -40,7 +40,7 @@ untrusted.**
 
 ```bash
 API_KEY=dev .venv/bin/pytest -q            # Run test suite. API_KEY is REQUIRED: without it collection fails
-API_KEY=dev ./run.sh                       # local uvicorn
+./scripts/dev-server.sh start 8091        # isolated local server
 systemctl --user restart agent-api.service # the deployed unit (reads ~/.config/agent-api/env)
 ```
 
@@ -51,7 +51,8 @@ does not change the running service until that file is edited and the unit resta
 **Isolated Worktrees (`.worktrees/`):** Other tools actively rely on the live `agent-api.service`
 on `:8090`. When developing or testing new features/integrations:
 - Create an isolated git worktree inside `.worktrees/<name>` (e.g., `git worktree add .worktrees/my-feature -b feat/my-feature`). `.worktrees/` is gitignored so it never dirties `git status`.
-- Run tests or an isolated dev server on an alternate port/DB from inside the worktree — **never take down `:8090`** during development.
+- Use `./scripts/dev-server.sh start <port>` from the worktree on an alternate port. The script configures its own database and workspace paths.
+- If starting the server manually, use an alternate port and database, and set `SESSION_WORK_ROOT` to a dedicated directory owned by the development server user. Startup cleanup sweeps that tree and can delete live session workspaces if the path is shared. **Never take down `:8090`** during development.
 
 ## Rate-limit classification (`app/ratelimit.py`)
 

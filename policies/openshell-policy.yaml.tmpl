@@ -1,8 +1,8 @@
 version: 1
 
 process:
-  run_as_user: "1000"
-  run_as_group: "1000"
+  run_as_user: "@UID@"
+  run_as_group: "@GID@"
 
 filesystem_policy:
   include_workdir: true
@@ -15,7 +15,7 @@ filesystem_policy:
     - /etc
   read_write:
     - /tmp
-    - /home/rrosa
+    - @HOME@
     - /var/tmp/agent-api/jobs
     - /var/tmp/agent-api/sessions
 
@@ -24,8 +24,8 @@ network_policies:
     binaries:
       - path: /usr/local/bin/agy
       - path: /usr/local/bin/claude
-      - path: /home/rrosa/.local/bin/agy
-      - path: /home/rrosa/.local/share/claude/versions/*
+      - path: @AGY_PATH@
+      - path: @CLAUDE_PATH@
     endpoints:
       # Google / Gemini / Antigravity OAuth & inference endpoints
       - host: oauth2.googleapis.com

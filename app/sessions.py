@@ -829,6 +829,7 @@ class SessionManager:
                         except asyncio.CancelledError:
                             pass
                     await _terminate_and_reap_proc(proc)
+                    await cleanup_sandbox_job(session_id)
                 finally:
                     if proc.returncode is not None:
                         self._unreaped_procs.pop(session_id, None)

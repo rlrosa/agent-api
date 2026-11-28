@@ -349,7 +349,7 @@ class OpenShellBackend:
             return cmd
 
         sandbox_name = sanitize_sandbox_name(job_id, workspace_path)
-        policy_path = os.path.abspath(self.settings.openshell_policy_path)
+        policy_path = os.path.abspath(os.path.expanduser(self.settings.openshell_policy_path))
         mounts = self._build_mounts(workspace_path, agent)
         driver_config = {
             "docker": {
@@ -392,12 +392,28 @@ class OpenShellBackend:
                 "sandbox",
                 "delete",
                 sandbox_name,
-                stdout=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
-            await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            try:
+                _, stderr = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                logger.warning("OpenShell sandbox cleanup for '%s' timed out", sandbox_name)
+                return
+            if proc.returncode != 0:
+                logger.warning(
+                    "OpenShell sandbox cleanup for '%s' exited with code %s: %s",
+                    sandbox_name, proc.returncode, stderr.decode(errors="replace").strip(),
+                )
         except Exception as exc:
-            logger.debug(f"OpenShell sandbox cleanup for '{sandbox_name}' finished with note: {exc}")
+            logger.warning("OpenShell sandbox cleanup for '%s' failed: %s", sandbox_name, exc)
 
 
 def get_sandbox_backend(settings: Optional[Settings] = None):
