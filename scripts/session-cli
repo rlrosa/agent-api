@@ -32,7 +32,7 @@ DEFAULT_STATE: Dict[str, Any] = {
     "api_key": "",
     "session_id": None,
     "agent": "agy",
-    "model": "flash",
+    "model": "hydrogen",
     "effort": "low",
     "idle_timeout": 900,
     "wait": 90,
@@ -555,7 +555,7 @@ def main() -> int:
     parser.add_argument("--url", help="Override server URL (e.g. http://127.0.0.1:8091)")
     parser.add_argument("--key", help="Override X-API-Key")
     parser.add_argument("--agent", help="Agent for new sessions (agy or claude)")
-    parser.add_argument("--model", help="Model alias/name for new sessions (e.g. flash, sonnet)")
+    parser.add_argument("--model", help="Model alias/name for new sessions (e.g. hydrogen, sonnet)")
     parser.add_argument("--effort", help="Effort template for new sessions (low, med, high)")
     parser.add_argument("--idle-timeout", type=int, help="Idle timeout in seconds for new sessions (default: 900)")
     parser.add_argument("--wait", type=int, help="Max synchronous HTTP wait per turn in seconds (default: 90)")

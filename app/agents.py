@@ -23,10 +23,10 @@ class AgentSpec(BaseModel):
 # for cost safety. Ambiguous inputs scoring within 0.10 of the best fuzzy match
 # resolve to whichever candidate appears earliest in these lists (cheapest-first).
 VALID_AGY_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-3.8-flash-low",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-high",
+    "gemini-4-hydrogen",
+    "gemini-4-hydrogen-low",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-high",
     "gemini-4-argon",
     "gemini-4-argon-low",
     "gemini-4-argon-medium",
@@ -44,10 +44,14 @@ VALID_AGY_MODELS = [
 ]
 
 LEGACY_AGY_MODEL_ALIASES = {
-    "gemini-3.6-flash": "gemini-3.8-flash",
-    "gemini-3.6-flash-low": "gemini-3.8-flash-low",
-    "gemini-3.6-flash-medium": "gemini-3.8-flash-medium",
-    "gemini-3.6-flash-high": "gemini-3.8-flash-high",
+    "gemini-3.8-flash": "gemini-4-hydrogen",
+    "gemini-3.8-flash-low": "gemini-4-hydrogen-low",
+    "gemini-3.8-flash-medium": "gemini-4-hydrogen-medium",
+    "gemini-3.8-flash-high": "gemini-4-hydrogen-high",
+    "gemini-3.6-flash": "gemini-4-hydrogen",
+    "gemini-3.6-flash-low": "gemini-4-hydrogen-low",
+    "gemini-3.6-flash-medium": "gemini-4-hydrogen-medium",
+    "gemini-3.6-flash-high": "gemini-4-hydrogen-high",
 }
 
 VALID_CLAUDE_MODELS = [
@@ -72,7 +76,7 @@ def resolve_model(agent: str, raw_model: Optional[str]) -> str:
     settings = get_settings()
     if agent in ("agy", "mock_agy_session"):
         supported = VALID_AGY_MODELS
-        default = settings.agy_default_model or "gemini-3.8-flash-low"
+        default = settings.agy_default_model or "gemini-4-hydrogen-low"
     elif agent in ("claude", "mock_claude_session"):
         supported = VALID_CLAUDE_MODELS
         default = settings.claude_default_model or "claude-sonnet-5"

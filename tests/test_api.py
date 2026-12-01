@@ -159,13 +159,13 @@ def test_fuzzy_model_and_effort_resolution():
     assert resolve_effort("high") == "high"
 
     # 2. Near-miss resolution
-    assert resolve_model("agy", "gemini-3.8-flsh") == "gemini-3.8-flash"
+    assert resolve_model("agy", "gemini-4-hydrogn") == "gemini-4-hydrogen"
     assert resolve_model("claude", "sonnet") == "claude-sonnet-5"
     assert resolve_effort("med") == "medium"
     assert resolve_effort("HIGH") == "high"
 
     # 3. Garbage -> Default
-    assert resolve_model("agy", "zzzzzz") == "gemini-3.8-flash-low"
+    assert resolve_model("agy", "zzzzzz") == "gemini-4-hydrogen-low"
     assert resolve_model("claude", "zzzzzz") == "claude-sonnet-5"
     assert resolve_effort("zzzzzz") == "low"
 
@@ -173,8 +173,8 @@ def test_fuzzy_model_and_effort_resolution():
     agy_argv = build_agy_argv("test", model="--permission-mode", effort="--allowed-tools")
     claude_argv = build_claude_argv("test", model="--permission-mode", effort="--allowed-tools")
 
-    # Deliberate accepted behaviour: --permission-mode lands on premium gemini-4-argon (ratio 0.474), ensuring flag string never reaches argv
-    assert agy_argv[agy_argv.index("--model") + 1] == "gemini-4-argon"
+    # Deliberate accepted behaviour: --permission-mode lands on a resolved literal (cheapest-wins tie-break), ensuring flag string never reaches argv
+    assert agy_argv[agy_argv.index("--model") + 1] == "gemini-4-hydrogen"
     assert agy_argv[agy_argv.index("--effort") + 1] == "low"
 
     assert claude_argv[claude_argv.index("--model") + 1] == "claude-sonnet-5"
@@ -194,40 +194,40 @@ def test_fuzzy_model_cheapest_wins_tiebreak():
     from app.agents import resolve_model
 
     # Ambiguous inputs that score within 0.10 of a more expensive model resolve downward in cost
-    assert resolve_model("agy", "gemini") == "gemini-3.8-flash"  # not gemini-4-argon
+    assert resolve_model("agy", "gemini") == "gemini-4-hydrogen"  # not gemini-4-argon
     assert resolve_model("agy", "claude") == "claude-sonnet-5-5"  # not claude-opus-5-5
-    assert resolve_model("agy", "flash") == "gemini-3.8-flash"
+    assert resolve_model("agy", "hydrogen") == "gemini-4-hydrogen"
     assert resolve_model("claude", "sonnet") == "claude-sonnet-5"
     assert resolve_model("claude", "haiku") == "claude-haiku-4-5"
     assert resolve_model("claude", "opus-5") == "claude-opus-5"
-    assert resolve_model("agy", "gemini-3.8-flsh") == "gemini-3.8-flash"
+    assert resolve_model("agy", "gemini-4-hydrogn") == "gemini-4-hydrogen"
 
 
 def test_agy_38_migration_and_argv_resolution():
     from app.agents import build_agy_argv, resolve_model
 
-    # 1. Legacy 3.6 -> 3.8 alias (all four names)
-    assert resolve_model("agy", "gemini-3.6-flash") == "gemini-3.8-flash"
-    assert resolve_model("agy", "gemini-3.6-flash-low") == "gemini-3.8-flash-low"
-    assert resolve_model("agy", "gemini-3.6-flash-medium") == "gemini-3.8-flash-medium"
-    assert resolve_model("agy", "gemini-3.6-flash-high") == "gemini-3.8-flash-high"
+    # 1. Legacy 3.6 -> hydrogen alias (all four names)
+    assert resolve_model("agy", "gemini-3.6-flash") == "gemini-4-hydrogen"
+    assert resolve_model("agy", "gemini-3.6-flash-low") == "gemini-4-hydrogen-low"
+    assert resolve_model("agy", "gemini-3.6-flash-medium") == "gemini-4-hydrogen-medium"
+    assert resolve_model("agy", "gemini-3.6-flash-high") == "gemini-4-hydrogen-high"
 
     # Aliases produce expected argv
-    assert build_agy_argv("test", model="gemini-3.6-flash-low")[3:5] == ["--model", "gemini-3.8-flash-low"]
-    assert build_agy_argv("test", model="gemini-3.6-flash")[3:5] == ["--model", "gemini-3.8-flash"]
-    assert build_agy_argv("test", model="gemini-3.6-flash-medium")[3:5] == ["--model", "gemini-3.8-flash-medium"]
-    assert build_agy_argv("test", model="gemini-3.6-flash-high")[3:5] == ["--model", "gemini-3.8-flash-high"]
+    assert build_agy_argv("test", model="gemini-3.6-flash-low")[3:5] == ["--model", "gemini-4-hydrogen-low"]
+    assert build_agy_argv("test", model="gemini-3.6-flash")[3:5] == ["--model", "gemini-4-hydrogen"]
+    assert build_agy_argv("test", model="gemini-3.6-flash-medium")[3:5] == ["--model", "gemini-4-hydrogen-medium"]
+    assert build_agy_argv("test", model="gemini-3.6-flash-high")[3:5] == ["--model", "gemini-4-hydrogen-high"]
 
     # 2. Caller model reaching argv (D2)
-    argv = build_agy_argv("test", model="gemini-3.8-flash-high")
-    assert argv[argv.index("--model") + 1] == "gemini-3.8-flash-high"
+    argv = build_agy_argv("test", model="gemini-4-hydrogen-high")
+    assert argv[argv.index("--model") + 1] == "gemini-4-hydrogen-high"
     assert "--effort" not in argv
 
     # 3. Tier-stripping when effort is supplied (D3)
-    argv_stripped = build_agy_argv("test", model="gemini-3.8-flash-low", effort="high")
-    assert argv_stripped[argv_stripped.index("--model") + 1] == "gemini-3.8-flash"
+    argv_stripped = build_agy_argv("test", model="gemini-4-hydrogen-low", effort="high")
+    assert argv_stripped[argv_stripped.index("--model") + 1] == "gemini-4-hydrogen"
     assert argv_stripped[argv_stripped.index("--effort") + 1] == "high"
-    assert "gemini-3.8-flash-low" not in argv_stripped
+    assert "gemini-4-hydrogen-low" not in argv_stripped
 
 
 def test_agent_flags_resolution(caplog):
@@ -236,7 +236,7 @@ def test_agent_flags_resolution(caplog):
 
     # 1. Default argv unchanged
     agy_default = build_agy_argv("P", workspace_path="/ws")
-    assert agy_default == ['agy', '-p', 'P', '--model', 'gemini-3.8-flash-low', '--sandbox', '--add-dir', '/ws', '--output-format', 'json']
+    assert agy_default == ['agy', '-p', 'P', '--model', 'gemini-4-hydrogen-low', '--sandbox', '--add-dir', '/ws', '--output-format', 'json']
 
     claude_default = build_claude_argv("P")
     assert claude_default == ['claude', '-p', '--allowed-tools', 'View,Read', '--permission-mode', 'dontAsk', '--output-format', 'json']
@@ -305,17 +305,17 @@ def test_model_prices_config_and_cost_null(tmp_path):
 
     # 2. Priced model via MODEL_PRICES env var (per-1M tokens)
     # 14,000 in @ $0.30/1M + 200 out @ $2.50/1M = (4200 + 500) / 1M = $0.0047
-    os.environ["MODEL_PRICES"] = json.dumps({"gemini-3.8-flash-low": {"input": 0.30, "output": 2.50}})
+    os.environ["MODEL_PRICES"] = json.dumps({"gemini-4-hydrogen-low": {"input": 0.30, "output": 2.50}})
     try:
         settings_priced = get_settings()
-        assert "gemini-3.8-flash-low" in settings_priced.model_prices
-        rates = settings_priced.model_prices["gemini-3.8-flash-low"]
+        assert "gemini-4-hydrogen-low" in settings_priced.model_prices
+        rates = settings_priced.model_prices["gemini-4-hydrogen-low"]
         in_t = 14000
         out_t = 200
         computed_cost = round((in_t * rates["input"] + out_t * rates["output"]) / 1_000_000.0, 6)
         assert computed_cost == 0.0047
 
-        job2 = create_job("mock_success", "echo test 2", model="gemini-3.8-flash-low", db_path=db_path)
+        job2 = create_job("mock_success", "echo test 2", model="gemini-4-hydrogen-low", db_path=db_path)
         finish_job(job2["id"], status="completed", input_tokens=in_t, output_tokens=out_t, total_tokens=in_t+out_t, db_path=db_path, cost_usd=computed_cost)
         fetched2 = get_job(job2["id"], db_path=db_path)
         assert fetched2["cost_usd"] == 0.0047
@@ -791,7 +791,7 @@ def test_queue_redaction():
     j = create_job(
         agent="mock_429",
         prompt=secret_prompt,
-        model="gemini-3.8-flash",
+        model="gemini-4-hydrogen",
         auth_mode="key",
         api_key_name="test-consumer",
         db_path=db_path,
