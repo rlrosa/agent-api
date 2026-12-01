@@ -126,24 +126,24 @@ def test_build_agy_session_argv(monkeypatch):
     assert argv[:5] == ["agy", "--input-format", "stream-json", "--output-format", "stream-json"]
     assert "-p" not in argv
     assert "--model" in argv
-    assert "gemini-3.8-flash-low" in argv
+    assert "gemini-4-hydrogen-low" in argv
 
     # Workspace path: --add-dir /path
     argv_ws = build_agy_session_argv(workspace_path="/tmp/session_1")
     assert "--add-dir" in argv_ws
     assert argv_ws[argv_ws.index("--add-dir") + 1] == "/tmp/session_1"
 
-    # Fuzzy model and effort: 'med' -> 'medium', 'flash' -> 'gemini-3.8-flash'
-    argv_eff = build_agy_session_argv(model="flash", effort="med")
+    # Fuzzy model and effort: 'med' -> 'medium', 'hydrogen' -> 'gemini-4-hydrogen'
+    argv_eff = build_agy_session_argv(model="hydrogen", effort="med")
     assert "--model" in argv_eff
     # When effort is given, tier suffix must be stripped
-    assert argv_eff[argv_eff.index("--model") + 1] == "gemini-3.8-flash"
+    assert argv_eff[argv_eff.index("--model") + 1] == "gemini-4-hydrogen"
     assert "--effort" in argv_eff
     assert argv_eff[argv_eff.index("--effort") + 1] == "medium"
 
     # Tier stripping with explicit tiered model name and effort
-    argv_tier = build_agy_session_argv(model="gemini-3.8-flash-high", effort="low")
-    assert argv_tier[argv_tier.index("--model") + 1] == "gemini-3.8-flash"
+    argv_tier = build_agy_session_argv(model="gemini-4-hydrogen-high", effort="low")
+    assert argv_tier[argv_tier.index("--model") + 1] == "gemini-4-hydrogen"
     assert argv_tier[argv_tier.index("--effort") + 1] == "low"
 
     # AGENT_FLAGS_AGY override
@@ -211,7 +211,7 @@ def test_sessions_crud_and_lifecycle(tmp_db_path):
     """Test session creation, updates, and closure."""
     session = create_session_row(
         agent="agy",
-        model="gemini-3.8-flash-low",
+        model="gemini-4-hydrogen-low",
         effort="low",
         idle_timeout=600,
         turn_timeout=90,
@@ -224,7 +224,7 @@ def test_sessions_crud_and_lifecycle(tmp_db_path):
     assert session is not None
     session_id = session["id"]
     assert session["agent"] == "agy"
-    assert session["model"] == "gemini-3.8-flash-low"
+    assert session["model"] == "gemini-4-hydrogen-low"
     assert session["effort"] == "low"
     assert session["status"] == "starting"
     assert session["turn_count"] == 0
@@ -490,7 +490,7 @@ def http_client(tmp_path, monkeypatch):
     monkeypatch.setenv("API_KEYS", "alice:key-alice:jobs,bob:key-bob:jobs,monitor:key-monitor:stats,admin:key-admin:jobs+stats+admin")
     monkeypatch.setenv("ALLOW_MOCK_AGENT", "1")
     monkeypatch.setenv("BWRAP_ENABLED", "0")
-    monkeypatch.setenv("MODEL_PRICES", '{"gemini-3.8-flash-low": {"input": 0.50, "output": 2.00}}')
+    monkeypatch.setenv("MODEL_PRICES", '{"gemini-4-hydrogen-low": {"input": 0.50, "output": 2.00}}')
 
     init_db(test_db)
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
@@ -505,7 +505,7 @@ def test_e2e_agy_session_lifecycle(http_client):
         headers={"X-API-Key": "key-alice"},
         json={
             "agent": "mock_agy_session",
-            "model": "gemini-3.8-flash-low",
+            "model": "gemini-4-hydrogen-low",
             "prompt": "Hello Turn 1",
             "idle_timeout": 60,
         },
@@ -1001,7 +1001,7 @@ async def test_agy_stream_driver_nested_wire_format(monkeypatch):
 
     parsed = await driver.parse_response(
         reader,
-        model="gemini-3.8-flash-low",
+        model="gemini-4-hydrogen-low",
         settings=get_settings(),
         prev_cum_usage={},
     )
@@ -2894,9 +2894,9 @@ def test_partial_attachment_write_and_db_outage_reconciliation(http_client, monk
     monkeypatch.delenv("AGENT_FLAGS_AGY", raising=False)
     monkeypatch.delenv("AGENT_FLAGS_CLAUDE", raising=False)
     monkeypatch.setenv("DEFAULT_EFFORT", "low")
-    agy_cmd = build_agy_argv("hello", model="gemini-3.8-flash-high", effort=None)
+    agy_cmd = build_agy_argv("hello", model="gemini-4-hydrogen-high", effort=None)
     assert "--effort" not in agy_cmd
-    assert "gemini-3.8-flash-high" in agy_cmd
+    assert "gemini-4-hydrogen-high" in agy_cmd
     claude_cmd = build_claude_argv("hello", effort=None)
     assert "--effort" not in claude_cmd
     monkeypatch.delenv("DEFAULT_EFFORT", raising=False)

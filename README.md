@@ -438,7 +438,7 @@ curl -s -X POST https://agent-api.rela.uy/v1/sessions \
   -H "Content-Type: application/json" \
   -d '{
     "agent": "agy",
-    "model": "flash",
+    "model": "hydrogen",
     "effort": "med",
     "prompt": "Remember codeword ORBIT-19 and inspect the attached receipt.",
     "attachments": [

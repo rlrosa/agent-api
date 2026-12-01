@@ -20,8 +20,8 @@ def seed_database(db_path: str):
     ]
 
     agents_models = [
-        ("agy", "gemini-3.8-flash"),
-        ("agy", "gemini-4-argon"),
+        ("agy", "gemini-4-hydrogen"),
+        ("agy", "gemini-4-neon"),
         ("claude", "claude-sonnet-5"),
     ]
 
@@ -57,7 +57,7 @@ def seed_database(db_path: str):
         j_fail = create_job(
             agent="agy",
             prompt=f"Failed task for {key_name}",
-            model="gemini-3.8-flash",
+            model="gemini-4-hydrogen",
             client_ip=ip,
             auth_mode=auth_mode,
             api_key_name=key_name,
@@ -76,7 +76,7 @@ def seed_database(db_path: str):
         create_job(
             agent="agy",
             prompt=f"Pending task for {key_name}",
-            model="gemini-3.8-flash",
+            model="gemini-4-hydrogen",
             client_ip=ip,
             auth_mode=auth_mode,
             api_key_name=key_name,

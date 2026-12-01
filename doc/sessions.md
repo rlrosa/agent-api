@@ -36,7 +36,7 @@ flowchart LR
 ## Multi-Turn Conversation & Prompt Cache Flow
 
 In chat applications such as WhatsApp bots, users submit sequential messages and attachments over an extended dialogue. With warm sessions:
-- **Turn 1**: The client creates a session with `POST /v1/sessions`, optionally supplying an initial prompt, model (`"flash"`), effort (`"low"` or `"med"`), and attachments (e.g. an invoice image or receipt). The session is allocated an isolated directory in `SESSION_WORK_ROOT/<session_id>/`, starts `bwrap`, materializes files into `attachments/`, and runs Turn 1.
+- **Turn 1**: The client creates a session with `POST /v1/sessions`, optionally supplying an initial prompt, model (`"hydrogen"`), effort (`"low"` or `"med"`), and attachments (e.g. an invoice image or receipt). The session is allocated an isolated directory in `SESSION_WORK_ROOT/<session_id>/`, starts `bwrap`, materializes files into `attachments/`, and runs Turn 1.
 - **Turn 2+**: When the user follows up via `POST /v1/sessions/<session_id>/messages`, the prompt is written directly to the warm process's `stdin`. The LLM agent reads the existing attachments on disk and leverages server-side prompt cache tokens, reducing turn latency and token consumption by up to 90–99%.
 - **Double-Text Handling**: A per-session FIFO lock serializes overlapping incoming messages. If a user double-texts before Turn 1 finishes, Turn 2 queues behind it safely up to `MAX_QUEUED_TURNS_PER_SESSION`.
 - **Idle Auto-Close**: An automated idle reaper checks `last_active_at`. If no message arrives within `SESSION_IDLE_TIMEOUT` (default 15 minutes), the process is signaled with `EOF`, terminated, and its workspace reaped.
@@ -209,7 +209,7 @@ Spawns a new warm agent process. Accepts JSON or `multipart/form-data`.
 ```json
 {
   "agent": "agy",
-  "model": "flash",
+  "model": "hydrogen",
   "effort": "low",
   "prompt": "Remember secret code DELTA-7 and analyze invoice.pdf",
   "attachments": [
@@ -230,7 +230,7 @@ Spawns a new warm agent process. Accepts JSON or `multipart/form-data`.
 {
   "id": "e3b0c442-98fc-1c14-9afb-4c8996fb9242",
   "agent": "agy",
-  "model": "gemini-3.8-flash-low",
+  "model": "gemini-4-hydrogen-low",
   "effort": "low",
   "status": "idle",
   "turn_count": 1,
@@ -329,7 +329,7 @@ Run with no arguments to attach to the cached warm session (or spawn a fresh one
 #   /status                        Show live server health & idle countdown
 #   /history                       Show all turns in the session
 #   /attach ./receipt.jpg <prompt> Upload a local file with your turn
-#   /new agy flash med             Start a fresh session with new model/effort
+#   /new agy hydrogen med             Start a fresh session with new model/effort
 #   /close                         Kill remote session & reap workspace
 #   /quit (or Ctrl+D)              Exit REPL while keeping session warm
 ```
@@ -415,7 +415,7 @@ async function handleUserMessage(chatId, text, mediaAttachment) {
     // 1. First turn: create new session
     const res = await api.post("/v1/sessions", {
       agent: "agy",
-      model: "flash",
+      model: "hydrogen",
       effort: "low",
       prompt: text,
       attachments: mediaAttachment ? [mediaAttachment] : []
@@ -438,7 +438,7 @@ async function handleUserMessage(chatId, text, mediaAttachment) {
       // 3. Session expired or closed: seamlessly start a fresh session
       const freshRes = await api.post("/v1/sessions", {
         agent: "agy",
-        model: "flash",
+        model: "hydrogen",
         effort: "low",
         prompt: text,
         attachments: mediaAttachment ? [mediaAttachment] : []
