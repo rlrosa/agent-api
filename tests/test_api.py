@@ -850,3 +850,10 @@ def test_next_fallback_model_stays_in_provider_and_tier():
     assert next_fallback_model("agy", "gemini-4-hydrogen-low", tried=("gemini-4-neon-low",)) is None
     assert next_fallback_model("agy", "claude-opus-5-5-low") == "claude-sonnet-5-5-low"
     assert next_fallback_model("claude", "claude-sonnet-5") is None
+def test_legacy_default_model_override_is_aliased(monkeypatch):
+    from app.agents import resolve_model
+
+    monkeypatch.setenv("AGY_DEFAULT_MODEL", "gemini-3.8-flash-low")
+    assert resolve_model("agy", None) == "gemini-4-hydrogen-low"
+    monkeypatch.setenv("AGY_DEFAULT_MODEL", "gemini-4-argon-high")
+    assert resolve_model("agy", None) == "gemini-4-neon-high"
