@@ -3,6 +3,8 @@ import logging
 import os
 import shutil
 import sys
+import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 from pydantic import BaseModel, Field
 from app.config import get_settings
@@ -130,6 +132,52 @@ def resolve_model(agent: str, raw_model: Optional[str]) -> str:
 
     # Safe fallback: no match or poor match lands on default model
     return default
+
+
+UNKNOWN_MODEL_MARKERS = (
+    "is not recognized as a known model",
+    "invalid model selection",
+)
+
+_MODEL_FALLBACKS: Dict[str, Dict[str, Any]] = {}
+_MODEL_FALLBACKS_LOCK = threading.Lock()
+
+
+def is_unknown_model_error(*texts: Optional[str]) -> bool:
+    """True if agy rejected the model name. Callers must pass stderr/error only, never stdout (agent output is data)."""
+    blob = "\n".join(t for t in texts if t).lower()
+    return any(m in blob for m in UNKNOWN_MODEL_MARKERS)
+
+
+def next_fallback_model(agent: str, failed_model: str, tried: tuple = ()) -> Optional[str]:
+    """
+    Pick a replacement for a model the agent no longer recognises: same provider prefix
+    (never cross to a pricier vendor), same tier suffix, a base family not already tried.
+    Returns a literal from VALID_AGY_MODELS or None.
+    """
+    if agent != "agy":
+        return None
+    excluded = {strip_model_tier(m) for m in tried} | {strip_model_tier(failed_model)}
+    provider = failed_model.split("-", 1)[0]
+    tier = failed_model[len(strip_model_tier(failed_model)):]  # "-low" / "" ...
+    for cand in VALID_AGY_MODELS:
+        if cand.split("-", 1)[0] != provider or strip_model_tier(cand) in excluded:
+            continue
+        if cand == strip_model_tier(cand) + tier:
+            return cand
+    return None
+
+
+def record_model_fallback(failed: str, used: str) -> None:
+    with _MODEL_FALLBACKS_LOCK:
+        entry = _MODEL_FALLBACKS.setdefault(failed, {"to": used, "count": 0, "last_at": 0.0})
+        entry.update(to=used, last_at=time.time())
+        entry["count"] += 1
+
+
+def get_model_fallbacks() -> Dict[str, Dict[str, Any]]:
+    with _MODEL_FALLBACKS_LOCK:
+        return {k: dict(v) for k, v in _MODEL_FALLBACKS.items()}
 
 
 def resolve_effort(raw_effort: Optional[str]) -> str:

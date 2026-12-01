@@ -26,6 +26,7 @@ from app.agents import (
     AGENTS,
     ensure_available,
     get_agent_availability,
+    get_model_fallbacks,
     resolve_effort,
     resolve_model,
     validate_agent_model,
@@ -279,6 +280,7 @@ async def healthz():
         confinement=check_bwrap_confinement(),
         active_sessions=session_manager.active_session_count(),
         max_active_sessions=settings.max_active_sessions,
+        model_fallbacks=get_model_fallbacks(),
     )
 
 

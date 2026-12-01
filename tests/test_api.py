@@ -839,3 +839,14 @@ def test_legacy_argon_aliases_resolve_to_neon():
 
     assert resolve_model("agy", "gemini-4-argon") == "gemini-4-neon"
     assert resolve_model("agy", "gemini-4-argon-high") == "gemini-4-neon-high"
+
+
+def test_next_fallback_model_stays_in_provider_and_tier():
+    from app.agents import next_fallback_model
+
+    assert next_fallback_model("agy", "gemini-4-hydrogen-low") == "gemini-4-neon-low"
+    assert next_fallback_model("agy", "gemini-4-neon-high") == "gemini-4-hydrogen-high"
+    assert next_fallback_model("agy", "gemini-4-hydrogen") == "gemini-4-neon"
+    assert next_fallback_model("agy", "gemini-4-hydrogen-low", tried=("gemini-4-neon-low",)) is None
+    assert next_fallback_model("agy", "claude-opus-5-5-low") == "claude-sonnet-5-5-low"
+    assert next_fallback_model("claude", "claude-sonnet-5") is None

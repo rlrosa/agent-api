@@ -6,9 +6,17 @@ import shutil
 import signal
 import time
 from typing import Any, Dict, List, Optional
-from app.agents import AGENTS, ensure_available, strip_model_tier
+from app.agents import (
+    AGENTS,
+    ensure_available,
+    is_unknown_model_error,
+    next_fallback_model,
+    record_model_fallback,
+    resolve_model,
+    strip_model_tier,
+)
 from app.config import get_settings
-from app.db import finish_job, get_job
+from app.db import finish_job, get_job, set_job_model
 
 from app.ratelimit import is_rate_limit_error
 
@@ -216,7 +224,11 @@ def wrap_cmd_with_bwrap(cmd: List[str], workspace_path: str, agent: str) -> List
 
 
 
-async def run_job(job: Dict[str, Any], custom_argv: Optional[List[str]] = None) -> Dict[str, Any]:
+async def run_job(
+    job: Dict[str, Any],
+    custom_argv: Optional[List[str]] = None,
+    _tried_models: tuple = (),
+) -> Dict[str, Any]:
     settings = get_settings()
     job_id = job["id"]
     agent_name = job["agent"]
@@ -470,12 +482,35 @@ async def run_job(job: Dict[str, Any], custom_argv: Optional[List[str]] = None) 
         )
         will_retry = is_rate_limit and (attempts < max_attempts)
 
-        should_keep = (settings.keep_workspace_on_failure and status == "failed") or will_retry
+        # The agent no longer recognises the model: retry once on a sibling model (workspace must survive).
+        failed_model = None
+        fallback_model = None
+        if (
+            status == "failed"
+            and custom_argv is None
+            and agent_name == "agy"
+            and exit_code not in (0, None)
+            and not _tried_models
+            and is_unknown_model_error(stderr_str, error_msg)
+        ):
+            failed_model = resolve_model("agy", job.get("model"))
+            fallback_model = next_fallback_model("agy", failed_model, _tried_models)
+
+        should_keep = (settings.keep_workspace_on_failure and status == "failed") or will_retry or bool(fallback_model)
         if not should_keep:
             if os.path.exists(workspace_path):
                 shutil.rmtree(workspace_path, ignore_errors=True)
             from app.attachments import get_upload_staging_dir
             shutil.rmtree(get_upload_staging_dir(workspace_path), ignore_errors=True)
+
+    if fallback_model:
+        logger.warning(
+            f"MODEL_FALLBACK job={job_id} agent={agent_name} unavailable_model={failed_model} "
+            f"fallback_model={fallback_model}: agy rejected the model; retrying once"
+        )
+        record_model_fallback(failed_model, fallback_model)
+        set_job_model(job_id, fallback_model, db_path=job.get("db_path"))
+        return await run_job({**job, "model": fallback_model}, custom_argv, _tried_models=(failed_model,))
 
     result = finish_job(
         job_id=job_id,

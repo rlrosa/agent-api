@@ -350,3 +350,66 @@ async def test_claude_upstream_cost_reporting(tmp_env):
 
 
 
+
+
+FAKE_AGY = (
+    "import sys; m = sys.argv[sys.argv.index('--model') + 1]\n"
+    "if m.startswith('gemini-4-hydrogen'):\n"
+    "    sys.stderr.write('error: invalid model selection (--model \"%s\"): model %s is not recognized as a known model' % (m, m)); sys.exit(1)\n"
+    "print('ran on ' + m)\n"
+)
+
+
+def _patch_fake_agy(monkeypatch, script=FAKE_AGY):
+    import app.runner as runner
+
+    spec = runner.AGENTS["agy"]
+    monkeypatch.setitem(
+        runner.AGENTS,
+        "agy",
+        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script, "--model", model]},
+    )
+    monkeypatch.setattr(runner, "ensure_available", lambda name: None)
+    monkeypatch.setenv("BWRAP_ENABLED", "0")
+
+
+@pytest.mark.asyncio
+async def test_unknown_model_falls_back_to_sibling(tmp_env, monkeypatch):
+    from app.agents import get_model_fallbacks
+
+    _patch_fake_agy(monkeypatch)
+    create_job("agy", "hi", model="gemini-4-hydrogen-low", db_path=tmp_env["db_path"])
+    claimed = claim_next_job(db_path=tmp_env["db_path"])
+    result = await run_job(claimed)
+
+    assert result["status"] == "completed"
+    assert "ran on gemini-4-neon-low" in result["stdout"]
+    assert get_job(claimed["id"], db_path=tmp_env["db_path"])["model"] == "gemini-4-neon-low"
+    fb = get_model_fallbacks()["gemini-4-hydrogen-low"]
+    assert fb["to"] == "gemini-4-neon-low" and fb["count"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_unknown_model_fallback_is_single_hop(tmp_env, monkeypatch):
+    # Every gemini model rejected: one retry only, then a plain failure (no loop, no cross-vendor jump).
+    script = "import sys; m = sys.argv[-1]; sys.stderr.write('model %s is not recognized as a known model' % m); sys.exit(1)"
+    _patch_fake_agy(monkeypatch, script)
+    create_job("agy", "hi", model="gemini-4-hydrogen-low", db_path=tmp_env["db_path"])
+    claimed = claim_next_job(db_path=tmp_env["db_path"])
+    result = await run_job(claimed)
+
+    assert result["status"] == "failed"
+    assert "gemini-4-neon-low" in result["stderr"]
+
+
+@pytest.mark.asyncio
+async def test_stdout_text_never_triggers_fallback(tmp_env, monkeypatch):
+    # Agent output is data: the marker phrase in stdout of a failing job must not trigger a retry.
+    script = "import sys; print('is not recognized as a known model'); sys.exit(1)"
+    _patch_fake_agy(monkeypatch, script)
+    create_job("agy", "hi", model="gemini-4-hydrogen-low", db_path=tmp_env["db_path"])
+    claimed = claim_next_job(db_path=tmp_env["db_path"])
+    result = await run_job(claimed)
+
+    assert result["status"] == "failed"
+    assert get_job(claimed["id"], db_path=tmp_env["db_path"])["model"] == "gemini-4-hydrogen-low"

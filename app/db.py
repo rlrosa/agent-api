@@ -271,6 +271,14 @@ def claim_next_job(now: Optional[float] = None, db_path: Optional[str] = None) -
             return _row_to_dict(row)
 
 
+def set_job_model(job_id: str, model: str, db_path: Optional[str] = None) -> None:
+    """Record the model a job actually ran on (used when a model fallback replaces the requested one)."""
+    path = _get_db_path(db_path)
+    with _db_lock:
+        with _connect(path) as conn:
+            conn.execute("UPDATE jobs SET model = ? WHERE id = ?", (model, job_id))
+
+
 def finish_job(
     job_id: str,
     status: str,
