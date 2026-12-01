@@ -839,3 +839,12 @@ def test_legacy_argon_aliases_resolve_to_neon():
 
     assert resolve_model("agy", "gemini-4-argon") == "gemini-4-neon"
     assert resolve_model("agy", "gemini-4-argon-high") == "gemini-4-neon-high"
+
+
+def test_legacy_default_model_override_is_aliased(monkeypatch):
+    from app.agents import resolve_model
+
+    monkeypatch.setenv("AGY_DEFAULT_MODEL", "gemini-3.8-flash-low")
+    assert resolve_model("agy", None) == "gemini-4-hydrogen-low"
+    monkeypatch.setenv("AGY_DEFAULT_MODEL", "gemini-4-argon-high")
+    assert resolve_model("agy", None) == "gemini-4-neon-high"

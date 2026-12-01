@@ -84,6 +84,11 @@ def resolve_model(agent: str, raw_model: Optional[str]) -> str:
     if agent in ("agy", "mock_agy_session"):
         supported = VALID_AGY_MODELS
         default = settings.agy_default_model or "gemini-4-hydrogen-low"
+        # An operator override may still use a retired name: honour it via the legacy alias.
+        for legacy_k, legacy_v in LEGACY_AGY_MODEL_ALIASES.items():
+            if default.lower() == legacy_k.lower():
+                default = legacy_v
+                break
     elif agent in ("claude", "mock_claude_session"):
         supported = VALID_CLAUDE_MODELS
         default = settings.claude_default_model or "claude-sonnet-5"
