@@ -27,10 +27,10 @@ VALID_AGY_MODELS = [
     "gemini-4-hydrogen-low",
     "gemini-4-hydrogen-medium",
     "gemini-4-hydrogen-high",
-    "gemini-4-argon",
-    "gemini-4-argon-low",
-    "gemini-4-argon-medium",
-    "gemini-4-argon-high",
+    "gemini-4-neon",
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
     "claude-sonnet-5-5",
     "claude-sonnet-5-5-low",
     "claude-sonnet-5-5-medium",
@@ -44,6 +44,13 @@ VALID_AGY_MODELS = [
 ]
 
 LEGACY_AGY_MODEL_ALIASES = {
+    # Bare "gemini" would otherwise fuzzy-match the shorter (pricier) neon name
+    # just outside the 0.10 tie-break window; pin it to the cheapest model.
+    "gemini": "gemini-4-hydrogen",
+    "gemini-4-argon": "gemini-4-neon",
+    "gemini-4-argon-low": "gemini-4-neon-low",
+    "gemini-4-argon-medium": "gemini-4-neon-medium",
+    "gemini-4-argon-high": "gemini-4-neon-high",
     "gemini-3.8-flash": "gemini-4-hydrogen",
     "gemini-3.8-flash-low": "gemini-4-hydrogen-low",
     "gemini-3.8-flash-medium": "gemini-4-hydrogen-medium",

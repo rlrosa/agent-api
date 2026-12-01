@@ -194,7 +194,7 @@ def test_fuzzy_model_cheapest_wins_tiebreak():
     from app.agents import resolve_model
 
     # Ambiguous inputs that score within 0.10 of a more expensive model resolve downward in cost
-    assert resolve_model("agy", "gemini") == "gemini-4-hydrogen"  # not gemini-4-argon
+    assert resolve_model("agy", "gemini") == "gemini-4-hydrogen"  # not gemini-4-neon
     assert resolve_model("agy", "claude") == "claude-sonnet-5-5"  # not claude-opus-5-5
     assert resolve_model("agy", "hydrogen") == "gemini-4-hydrogen"
     assert resolve_model("claude", "sonnet") == "claude-sonnet-5"
@@ -832,3 +832,10 @@ def test_queue_redaction():
 
 
 
+
+
+def test_legacy_argon_aliases_resolve_to_neon():
+    from app.agents import resolve_model
+
+    assert resolve_model("agy", "gemini-4-argon") == "gemini-4-neon"
+    assert resolve_model("agy", "gemini-4-argon-high") == "gemini-4-neon-high"

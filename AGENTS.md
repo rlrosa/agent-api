@@ -126,10 +126,10 @@ re-opens it.
   (e.g., `gemini-4-hydrogen-low`) with a non-matching `--effort` is a hard error (exit 1).
   `build_agy_argv` enforces conflict-free emission: when `--effort` is explicitly supplied, any
   trailing `-low`/`-medium`/`-high` suffix is stripped from the model name before emission. Bare base
-  names (e.g., `gemini-4-hydrogen`, `gemini-4-argon`, `claude-sonnet-5-5`, `gpt-oss-120b`) are valid at
+  names (e.g., `gemini-4-hydrogen`, `gemini-4-neon`, `claude-sonnet-5-5`, `gpt-oss-120b`) are valid at
   runtime even though `agy models` lists only tiered names. Additionally, global `agy --help` advertises
   `xhigh` and `max` efforts, but every current model rejects them (exit 1), so supported efforts remain
-  `low|medium|high`. Note also that the `agy` allowlist reaches `claude-opus-5-5` and `gemini-4-argon`,
+  `low|medium|high`. Note also that the `agy` allowlist reaches `claude-opus-5-5` and `gemini-4-neon`,
   which are significantly more expensive than the gemini-4-hydrogen default, and fuzzy resolution can land
   a caller on one of them if similar names are requested. The cheapest-first ordering of both model lists
   (`VALID_AGY_MODELS` and `VALID_CLAUDE_MODELS`) is load-bearing for cost safety: `resolve_model` uses a

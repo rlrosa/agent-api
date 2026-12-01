@@ -21,7 +21,7 @@ def seed_database(db_path: str):
 
     agents_models = [
         ("agy", "gemini-4-hydrogen"),
-        ("agy", "gemini-4-argon"),
+        ("agy", "gemini-4-neon"),
         ("claude", "claude-sonnet-5"),
     ]
 
