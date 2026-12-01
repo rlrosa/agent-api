@@ -385,7 +385,7 @@ async def test_unknown_model_falls_back_to_sibling(tmp_env, monkeypatch):
     assert result["status"] == "completed"
     assert "ran on gemini-4-neon-low" in result["stdout"]
     assert get_job(claimed["id"], db_path=tmp_env["db_path"])["model"] == "gemini-4-neon-low"
-    fb = get_model_fallbacks()["gemini-4-hydrogen-low"]
+    fb = get_model_fallbacks()["agy:gemini-4-hydrogen-low"]
     assert fb["to"] == "gemini-4-neon-low" and fb["count"] >= 1
 
 
@@ -413,3 +413,29 @@ async def test_stdout_text_never_triggers_fallback(tmp_env, monkeypatch):
 
     assert result["status"] == "failed"
     assert get_job(claimed["id"], db_path=tmp_env["db_path"])["model"] == "gemini-4-hydrogen-low"
+
+
+@pytest.mark.asyncio
+async def test_claude_unknown_model_falls_back_via_stderr_marker(tmp_env, monkeypatch):
+    import app.runner as runner
+
+    script = (
+        "import sys; m = sys.argv[-1]\n"
+        "if m == 'claude-sonnet-5':\n"
+        "    print('There is an issue with the selected model'); sys.stderr.write('[claude-code:unrecognized_model]'); sys.exit(1)\n"
+        "print('ran on ' + m)\n"
+    )
+    spec = runner.AGENTS["claude"]
+    monkeypatch.setitem(
+        runner.AGENTS,
+        "claude",
+        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script, model]},
+    )
+    monkeypatch.setattr(runner, "ensure_available", lambda name: None)
+    monkeypatch.setenv("BWRAP_ENABLED", "0")
+    create_job("claude", "hi", model="claude-sonnet-5", db_path=tmp_env["db_path"])
+    claimed = claim_next_job(db_path=tmp_env["db_path"])
+    result = await run_job(claimed)
+
+    assert result["status"] == "completed"
+    assert "ran on claude-haiku-4-5" in result["stdout"]

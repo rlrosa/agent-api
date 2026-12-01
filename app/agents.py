@@ -19,6 +19,10 @@ class AgentSpec(BaseModel):
     supports_model_flag: bool
     default_model: Optional[str] = None
     default_flags: str = ""
+    # Model fallback: ordered (cheapest-first) allowlist and the stderr/error phrases that
+    # mean "the CLI rejected the model". Empty => no fallback for this agent.
+    models: List[str] = Field(default_factory=list)
+    unknown_model_markers: List[str] = Field(default_factory=list)
 
 
 # Note: The ordering of VALID_AGY_MODELS and VALID_CLAUDE_MODELS is load-bearing
@@ -139,33 +143,39 @@ def resolve_model(agent: str, raw_model: Optional[str]) -> str:
     return default
 
 
-UNKNOWN_MODEL_MARKERS = (
-    "is not recognized as a known model",
-    "invalid model selection",
-)
-
 _MODEL_FALLBACKS: Dict[str, Dict[str, Any]] = {}
 _MODEL_FALLBACKS_LOCK = threading.Lock()
 
 
-def is_unknown_model_error(*texts: Optional[str]) -> bool:
-    """True if agy rejected the model name. Callers must pass stderr/error only, never stdout (agent output is data)."""
+def _agent_spec(agent: str) -> Optional[AgentSpec]:
+    entry = AGENTS.get(agent)
+    return entry["spec"] if entry else None
+
+
+def is_unknown_model_error(agent: str, *texts: Optional[str]) -> bool:
+    """True if the agent's CLI rejected the model name, per that agent's markers.
+    Callers must pass stderr/error only, never stdout (agent output is data)."""
+    spec = _agent_spec(agent)
+    if not spec or not spec.unknown_model_markers:
+        return False
     blob = "\n".join(t for t in texts if t).lower()
-    return any(m in blob for m in UNKNOWN_MODEL_MARKERS)
+    return any(m.lower() in blob for m in spec.unknown_model_markers)
 
 
 def next_fallback_model(agent: str, failed_model: str, tried: tuple = ()) -> Optional[str]:
     """
-    Pick a replacement for a model the agent no longer recognises: same provider prefix
-    (never cross to a pricier vendor), same tier suffix, a base family not already tried.
-    Returns a literal from VALID_AGY_MODELS or None.
+    Pick a replacement for a model the agent no longer recognises, from that agent's own
+    `spec.models`: same provider prefix (never cross vendors), same tier suffix, a base
+    family not already tried; first match wins (lists are cheapest-first).
+    Returns a literal from the allowlist or None.
     """
-    if agent != "agy":
+    spec = _agent_spec(agent)
+    if not spec or not spec.models:
         return None
     excluded = {strip_model_tier(m) for m in tried} | {strip_model_tier(failed_model)}
     provider = failed_model.split("-", 1)[0]
     tier = failed_model[len(strip_model_tier(failed_model)):]  # "-low" / "" ...
-    for cand in VALID_AGY_MODELS:
+    for cand in spec.models:
         if cand.split("-", 1)[0] != provider or strip_model_tier(cand) in excluded:
             continue
         if cand == strip_model_tier(cand) + tier:
@@ -173,9 +183,9 @@ def next_fallback_model(agent: str, failed_model: str, tried: tuple = ()) -> Opt
     return None
 
 
-def record_model_fallback(failed: str, used: str) -> None:
+def record_model_fallback(agent: str, failed: str, used: str) -> None:
     with _MODEL_FALLBACKS_LOCK:
-        entry = _MODEL_FALLBACKS.setdefault(failed, {"to": used, "count": 0, "last_at": 0.0})
+        entry = _MODEL_FALLBACKS.setdefault(f"{agent}:{failed}", {"to": used, "count": 0, "last_at": 0.0})
         entry.update(to=used, last_at=time.time())
         entry["count"] += 1
 
@@ -358,6 +368,11 @@ AGENTS: Dict[str, Dict] = {
             supports_model_flag=True,
             default_model=None,
             default_flags="--sandbox",
+            models=VALID_AGY_MODELS,
+            unknown_model_markers=[
+                "is not recognized as a known model",
+                "invalid model selection",
+            ],
         ),
         "argv_builder": build_agy_argv,
         "session_argv_builder": build_agy_session_argv,
@@ -370,6 +385,9 @@ AGENTS: Dict[str, Dict] = {
             supports_model_flag=True,
             default_model=None,
             default_flags="--allowed-tools View,Read --permission-mode dontAsk",
+            models=VALID_CLAUDE_MODELS,
+            # The human-readable error goes to stdout; this marker is the stderr one.
+            unknown_model_markers=["[claude-code:unrecognized_model]"],
         ),
         "argv_builder": build_claude_argv,
         "session_argv_builder": build_claude_session_argv,

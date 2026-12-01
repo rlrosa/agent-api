@@ -149,8 +149,9 @@ re-opens it.
      `env=build_scrubbed_env(settings)`.
   3. On desktop hosts, initial `agy` login or local terminal invocations must run with
      `SSH_CONNECTION=1`.
-- **agy model fallback.** If `agy` rejects a model (`is not recognized as a known model` / `invalid model
-  selection`, matched on stderr/error only, never stdout), `run_job` retries once on a sibling from
+- **Model fallback (per agent).** Each `AgentSpec` declares `models` (cheapest-first allowlist) and
+  `unknown_model_markers`; an agent with neither has no fallback. If its CLI rejects a model (marker matched on
+  stderr/error only, never stdout), `run_job` retries once on a sibling from
   `next_fallback_model` (same provider prefix and tier, different base family, e.g. hydrogen-low -> neon-low),
   updates the job row's `model`, logs `MODEL_FALLBACK` at WARNING, and exposes counts under `model_fallbacks`
   in `/healthz`. Watchdogs should alert on a non-empty `model_fallbacks`: the job succeeds, so the only signal

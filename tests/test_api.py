@@ -849,7 +849,19 @@ def test_next_fallback_model_stays_in_provider_and_tier():
     assert next_fallback_model("agy", "gemini-4-hydrogen") == "gemini-4-neon"
     assert next_fallback_model("agy", "gemini-4-hydrogen-low", tried=("gemini-4-neon-low",)) is None
     assert next_fallback_model("agy", "claude-opus-5-5-low") == "claude-sonnet-5-5-low"
-    assert next_fallback_model("claude", "claude-sonnet-5") is None
+    # Generic: driven by each agent's spec.models, not hardcoded to agy
+    assert next_fallback_model("claude", "claude-sonnet-5") == "claude-haiku-4-5"
+    assert next_fallback_model("codex", "anything") is None
+    assert next_fallback_model("nonexistent", "x") is None
+
+
+def test_unknown_model_markers_are_per_agent():
+    from app.agents import is_unknown_model_error
+
+    assert is_unknown_model_error("agy", "model x is not recognized as a known model")
+    assert not is_unknown_model_error("claude", "model x is not recognized as a known model")
+    assert is_unknown_model_error("claude", "[claude-code:unrecognized_model] {}")
+    assert not is_unknown_model_error("codex", "invalid model selection")
 def test_legacy_default_model_override_is_aliased(monkeypatch):
     from app.agents import resolve_model
 

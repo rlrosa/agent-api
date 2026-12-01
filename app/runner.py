@@ -482,19 +482,18 @@ async def run_job(
         )
         will_retry = is_rate_limit and (attempts < max_attempts)
 
-        # The agent no longer recognises the model: retry once on a sibling model (workspace must survive).
+        # The agent's CLI no longer recognises the model: retry once on a sibling from its spec.models (workspace must survive).
         failed_model = None
         fallback_model = None
         if (
             status == "failed"
             and custom_argv is None
-            and agent_name == "agy"
             and exit_code not in (0, None)
             and not _tried_models
-            and is_unknown_model_error(stderr_str, error_msg)
+            and is_unknown_model_error(agent_name, stderr_str, error_msg)
         ):
-            failed_model = resolve_model("agy", job.get("model"))
-            fallback_model = next_fallback_model("agy", failed_model, _tried_models)
+            failed_model = resolve_model(agent_name, job.get("model"))
+            fallback_model = next_fallback_model(agent_name, failed_model, _tried_models)
 
         should_keep = (settings.keep_workspace_on_failure and status == "failed") or will_retry or bool(fallback_model)
         if not should_keep:
@@ -506,9 +505,9 @@ async def run_job(
     if fallback_model:
         logger.warning(
             f"MODEL_FALLBACK job={job_id} agent={agent_name} unavailable_model={failed_model} "
-            f"fallback_model={fallback_model}: agy rejected the model; retrying once"
+            f"fallback_model={fallback_model}: agent rejected the model; retrying once"
         )
-        record_model_fallback(failed_model, fallback_model)
+        record_model_fallback(agent_name, failed_model, fallback_model)
         set_job_model(job_id, fallback_model, db_path=job.get("db_path"))
         return await run_job({**job, "model": fallback_model}, custom_argv, _tried_models=(failed_model,))
 
