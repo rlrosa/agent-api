@@ -20,7 +20,8 @@ class AgentSpec(BaseModel):
     default_model: Optional[str] = None
     default_flags: str = ""
     # Model fallback: ordered (cheapest-first) allowlist and the stderr/error phrases that
-    # mean "the CLI rejected the model". Empty => no fallback for this agent.
+    # mean "the CLI rejected the model". Empty `models` or markers => no fallback for this agent
+    # (this is the per-agent opt-out; there is deliberately no global setting).
     models: List[str] = Field(default_factory=list)
     unknown_model_markers: List[str] = Field(default_factory=list)
 
@@ -162,31 +163,58 @@ def is_unknown_model_error(agent: str, *texts: Optional[str]) -> bool:
     return any(m.lower() in blob for m in spec.unknown_model_markers)
 
 
-def next_fallback_model(agent: str, failed_model: str, tried: tuple = ()) -> Optional[str]:
+def _provider_families(spec: AgentSpec, provider: str) -> List[str]:
+    """Distinct tier-stripped base families of one provider, in allowlist (cheapest-first) order."""
+    fams: List[str] = []
+    for m in spec.models:
+        base = strip_model_tier(m)
+        if m.split("-", 1)[0] == provider and base not in fams:
+            fams.append(base)
+    return fams
+
+
+def next_fallback_model(agent: str, failed_model: str) -> Optional[str]:
     """
-    Pick a replacement for a model the agent no longer recognises, from that agent's own
-    `spec.models`: same provider prefix (never cross vendors), same tier suffix, a base
-    family not already tried; first match wins (lists are cheapest-first).
+    Pick the replacement for a model the agent no longer recognises, from that agent's own
+    `spec.models`. Rule: same provider prefix (never cross vendors), same tier suffix, and the
+    NEAREST family after the failed one in the cheapest-first list (one step up in price, never a
+    silent downgrade); if there is none, the nearest family before it.
     Returns a literal from the allowlist or None.
     """
     spec = _agent_spec(agent)
     if not spec or not spec.models:
         return None
-    excluded = {strip_model_tier(m) for m in tried} | {strip_model_tier(failed_model)}
-    provider = failed_model.split("-", 1)[0]
-    tier = failed_model[len(strip_model_tier(failed_model)):]  # "-low" / "" ...
-    for cand in spec.models:
-        if cand.split("-", 1)[0] != provider or strip_model_tier(cand) in excluded:
-            continue
-        if cand == strip_model_tier(cand) + tier:
+    base = strip_model_tier(failed_model)
+    tier = failed_model[len(base):]  # "-low" / "" ...
+    fams = _provider_families(spec, failed_model.split("-", 1)[0])
+    if base not in fams:
+        return None
+    i = fams.index(base)
+    for cand_base in fams[i + 1:] + fams[:i][::-1]:
+        cand = cand_base + tier
+        if cand in spec.models:
             return cand
     return None
 
 
+def model_fallback_direction(agent: str, failed_model: str, used_model: str) -> str:
+    """'up' (pricier), 'down' (cheaper) or 'same', from allowlist order (cheapest-first)."""
+    spec = _agent_spec(agent)
+    if not spec:
+        return "same"
+    fams = _provider_families(spec, failed_model.split("-", 1)[0])
+    fb, ub = strip_model_tier(failed_model), strip_model_tier(used_model)
+    if fb not in fams or ub not in fams or fb == ub:
+        return "same"
+    return "up" if fams.index(ub) > fams.index(fb) else "down"
+
+
 def record_model_fallback(agent: str, failed: str, used: str) -> None:
+    # Called from the event loop and guarded by a lock; bounded by (agents x allowlist size) keys.
+    direction = model_fallback_direction(agent, failed, used)
     with _MODEL_FALLBACKS_LOCK:
         entry = _MODEL_FALLBACKS.setdefault(f"{agent}:{failed}", {"to": used, "count": 0, "last_at": 0.0})
-        entry.update(to=used, last_at=time.time())
+        entry.update(to=used, last_at=time.time(), direction=direction)
         entry["count"] += 1
 
 

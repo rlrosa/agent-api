@@ -91,7 +91,8 @@ def init_db(db_path: Optional[str] = None) -> None:
                 cached_tokens INTEGER,
                 total_tokens INTEGER,
                 cost_usd REAL,
-                api_key_name TEXT
+                api_key_name TEXT,
+                effective_model TEXT
             );
             """)
             # Migration check for existing databases
@@ -106,6 +107,7 @@ def init_db(db_path: Optional[str] = None) -> None:
                 "total_tokens": "INTEGER",
                 "cost_usd": "REAL",
                 "api_key_name": "TEXT",
+                "effective_model": "TEXT",
             }
             for col_name, col_type in new_cols.items():
                 if col_name not in cols:
@@ -256,7 +258,8 @@ def claim_next_job(now: Optional[float] = None, db_path: Optional[str] = None) -
                 UPDATE jobs
                 SET status = 'running',
                     started_at = ?,
-                    attempts = attempts + 1
+                    attempts = attempts + 1,
+                    effective_model = NULL
                 WHERE id = (
                     SELECT id FROM jobs
                     WHERE status = 'pending' AND next_attempt_at <= ?
@@ -271,12 +274,13 @@ def claim_next_job(now: Optional[float] = None, db_path: Optional[str] = None) -
             return _row_to_dict(row)
 
 
-def set_job_model(job_id: str, model: str, db_path: Optional[str] = None) -> None:
-    """Record the model a job actually ran on (used when a model fallback replaces the requested one)."""
+def set_job_effective_model(job_id: str, model: str, db_path: Optional[str] = None) -> None:
+    """Record the model a fallback ran this attempt on. jobs.model (the caller's intent, possibly NULL)
+    is never overwritten, so retries re-resolve from it. Cleared at every claim."""
     path = _get_db_path(db_path)
     with _db_lock:
         with _connect(path) as conn:
-            conn.execute("UPDATE jobs SET model = ? WHERE id = ?", (model, job_id))
+            conn.execute("UPDATE jobs SET effective_model = ? WHERE id = ?", (model, job_id))
 
 
 def finish_job(
@@ -463,7 +467,7 @@ def list_queue_jobs(
             params.append(min(max(1, limit), 500))
 
             sql = f"""
-                SELECT id, agent, model, status, attempts, created_at, started_at, finished_at, api_key_name, error
+                SELECT id, agent, model, effective_model, status, attempts, created_at, started_at, finished_at, api_key_name, error
                 FROM jobs
                 {where_sql}
                 ORDER BY created_at DESC

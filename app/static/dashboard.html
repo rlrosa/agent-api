@@ -801,6 +801,7 @@
 
                     let errSnippet = j.error ? (j.error.length > 60 ? j.error.substring(0, 60) + "..." : j.error) : "-";
                     let modelStr = j.model ? j.model : "(default)";
+                    if (j.effective_model) { modelStr += " → " + j.effective_model; }
                     let tenantStr = j.api_key_name || "default";
 
                     let selectTd = isAdmin ? `<td><input type="checkbox" class="job-checkbox" value="${j.id}"></td>` : "";

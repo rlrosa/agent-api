@@ -10,13 +10,13 @@ from app.agents import (
     AGENTS,
     ensure_available,
     is_unknown_model_error,
+    model_fallback_direction,
     next_fallback_model,
     record_model_fallback,
-    resolve_model,
     strip_model_tier,
 )
 from app.config import get_settings
-from app.db import finish_job, get_job, set_job_model
+from app.db import finish_job, get_job, set_job_effective_model
 
 from app.ratelimit import is_rate_limit_error
 
@@ -58,6 +58,15 @@ def find_declared_attachments(prompt: str, workspace_path: str) -> List[str]:
     return paths
 
 
+
+
+def _argv_model(argv: Optional[List[str]]) -> Optional[str]:
+    """The value following --model in an argv list, or None."""
+    if argv and "--model" in argv:
+        idx = argv.index("--model") + 1
+        if idx < len(argv):
+            return argv[idx]
+    return None
 
 
 def kill_active_job_process(job_id: str) -> bool:
@@ -227,7 +236,7 @@ def wrap_cmd_with_bwrap(cmd: List[str], workspace_path: str, agent: str) -> List
 async def run_job(
     job: Dict[str, Any],
     custom_argv: Optional[List[str]] = None,
-    _tried_models: tuple = (),
+    _fallback_from: Optional[str] = None,
 ) -> Dict[str, Any]:
     settings = get_settings()
     job_id = job["id"]
@@ -241,6 +250,7 @@ async def run_job(
 
     env = build_scrubbed_env(settings)
     prompt = job["prompt"]
+    raw_argv: Optional[List[str]] = None
 
     if custom_argv is not None:
         argv = wrap_cmd_with_bwrap(custom_argv, workspace_path, agent_name)
@@ -300,6 +310,7 @@ async def run_job(
             )
 
     timeout = job.get("timeout") or settings.job_timeout
+    run_started = time.monotonic()
     status = "failed"
     exit_code = None
     stdout_str = None
@@ -389,12 +400,7 @@ async def run_job(
 
                         # Fallback to configured prices (in USD per 1M tokens) if upstream cost is absent
                         if cost_usd is None:
-                            executed_model = None
-                            if "--model" in argv:
-                                try:
-                                    executed_model = argv[argv.index("--model") + 1]
-                                except IndexError:
-                                    pass
+                            executed_model = _argv_model(argv)
                             if not executed_model and job.get("model"):
                                 executed_model = job.get("model")
 
@@ -482,18 +488,30 @@ async def run_job(
         )
         will_retry = is_rate_limit and (attempts < max_attempts)
 
-        # The agent's CLI no longer recognises the model: retry once on a sibling from its spec.models (workspace must survive).
+        # The agent's CLI no longer recognises the model: retry once on a sibling from its spec.models
+        # (workspace must survive). The model asked of the CLI comes from argv, not job["model"]:
+        # it is what was actually rejected (tier stripped when effort is set; absent if none was sent).
         failed_model = None
         fallback_model = None
+        fallback_timeout = None
         if (
             status == "failed"
             and custom_argv is None
             and exit_code not in (0, None)
-            and not _tried_models
+            and _fallback_from is None
             and is_unknown_model_error(agent_name, stderr_str, error_msg)
         ):
-            failed_model = resolve_model(agent_name, job.get("model"))
-            fallback_model = next_fallback_model(agent_name, failed_model, _tried_models)
+            failed_model = _argv_model(raw_argv)
+            fallback_model = next_fallback_model(agent_name, failed_model) if failed_model else None
+        if fallback_model:
+            current = get_job(job_id, db_path=job.get("db_path"))
+            fallback_timeout = float(timeout) - (time.monotonic() - run_started)
+            if current and current.get("status") == "canceled":
+                logger.info(f"Job {job_id} canceled; skipping model fallback to {fallback_model}")
+                fallback_model = None
+            elif fallback_timeout < 1.0:
+                logger.warning(f"Job {job_id} has no time budget left for model fallback to {fallback_model}")
+                fallback_model = None
 
         should_keep = (settings.keep_workspace_on_failure and status == "failed") or will_retry or bool(fallback_model)
         if not should_keep:
@@ -503,13 +521,20 @@ async def run_job(
             shutil.rmtree(get_upload_staging_dir(workspace_path), ignore_errors=True)
 
     if fallback_model:
+        direction = model_fallback_direction(agent_name, failed_model, fallback_model)
         logger.warning(
             f"MODEL_FALLBACK job={job_id} agent={agent_name} unavailable_model={failed_model} "
-            f"fallback_model={fallback_model}: agent rejected the model; retrying once"
+            f"fallback_model={fallback_model} direction={direction}: agent rejected the model; retrying once"
         )
         record_model_fallback(agent_name, failed_model, fallback_model)
-        set_job_model(job_id, fallback_model, db_path=job.get("db_path"))
-        return await run_job({**job, "model": fallback_model}, custom_argv, _tried_models=(failed_model,))
+        set_job_effective_model(job_id, fallback_model, db_path=job.get("db_path"))
+        # In-memory only: the stored job row keeps the caller's model and timeout. The remaining
+        # budget keeps the whole job within its timeout (the stuck-job sweep assumes one run).
+        return await run_job(
+            {**job, "model": fallback_model, "timeout": fallback_timeout},
+            custom_argv,
+            _fallback_from=failed_model,
+        )
 
     result = finish_job(
         job_id=job_id,

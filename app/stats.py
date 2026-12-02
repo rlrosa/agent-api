@@ -324,14 +324,14 @@ def get_model_stats(from_ts: Optional[float] = None, to_ts: Optional[float] = No
     sql = f"""
         SELECT 
             COALESCE(agent, 'unknown') as agent,
-            model,
+            COALESCE(effective_model, model) as model,
             COUNT(*) as total_jobs,
             SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed_jobs,
             SUM(COALESCE(total_tokens, 0)) as total_tokens,
             AVG(COALESCE(input_tokens, 0)) as avg_input_tokens
         FROM jobs
         {where_sql}
-        GROUP BY agent, model
+        GROUP BY agent, COALESCE(effective_model, model)
         ORDER BY total_jobs DESC;
     """
 
@@ -356,9 +356,9 @@ def get_model_stats(from_ts: Optional[float] = None, to_ts: Optional[float] = No
                 dur_params.append(agent_val)
 
             if model_val is None:
-                dur_where.append("model IS NULL")
+                dur_where.append("COALESCE(effective_model, model) IS NULL")
             else:
-                dur_where.append("model = ?")
+                dur_where.append("COALESCE(effective_model, model) = ?")
                 dur_params.append(model_val)
 
             dur_sql = f"SELECT (finished_at - started_at) as dur FROM jobs WHERE {' AND '.join(dur_where)} ORDER BY dur ASC;"

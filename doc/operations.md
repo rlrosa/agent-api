@@ -38,6 +38,13 @@ systemctl --user status agent-api-auth-check.timer --no-pager
 journalctl --user -u agent-api-auth-check.service --no-pager
 ```
 
+## Model Fallback Alerting
+
+When an agent CLI stops recognising a model, jobs retry once on a sibling model and still succeed. Alert on a
+non-empty `model_fallbacks` in `curl -s http://127.0.0.1:8090/healthz | jq .model_fallbacks`, or on the
+`MODEL_FALLBACK` WARNING log line. `direction: "up"` means jobs are running on a pricier model until the
+default/allowlist is updated. Counters reset on service restart.
+
 ## Troubleshooting & Log Inspection
 - **Events Log Endpoint**: `GET /v1/logs?level=ERROR&limit=50`
 - **Security Endpoint**: `GET /v1/stats/security`

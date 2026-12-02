@@ -17,7 +17,7 @@ class HealthResponse(BaseModel):
     confinement: Optional[Dict[str, Any]] = None
     active_sessions: int = 0
     max_active_sessions: int = 10
-    model_fallbacks: Dict[str, Any] = {}
+    model_fallbacks: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 
 
 

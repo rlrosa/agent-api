@@ -6,7 +6,7 @@ import shutil
 import time
 import pytest
 from app.config import get_settings
-from app.db import create_job, claim_next_job, init_db, get_job
+from app.db import create_job, claim_next_job, init_db, get_job, cancel_job, schedule_retry
 from app.runner import run_job, build_scrubbed_env
 from app.attachments import compose_prompt
 
@@ -362,21 +362,24 @@ FAKE_AGY = (
 
 def _patch_fake_agy(monkeypatch, script=FAKE_AGY):
     import app.runner as runner
+    from app.agents import resolve_model
 
     spec = runner.AGENTS["agy"]
     monkeypatch.setitem(
         runner.AGENTS,
         "agy",
-        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script, "--model", model]},
+        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script, "--model", resolve_model("agy", model)]},
     )
     monkeypatch.setattr(runner, "ensure_available", lambda name: None)
     monkeypatch.setenv("BWRAP_ENABLED", "0")
+    monkeypatch.setattr("app.agents._MODEL_FALLBACKS", {})
 
 
 @pytest.mark.asyncio
-async def test_unknown_model_falls_back_to_sibling(tmp_env, monkeypatch):
+async def test_unknown_model_falls_back_to_sibling(tmp_env, monkeypatch, caplog):
     from app.agents import get_model_fallbacks
 
+    caplog.set_level("WARNING")
     _patch_fake_agy(monkeypatch)
     create_job("agy", "hi", model="gemini-4-hydrogen-low", db_path=tmp_env["db_path"])
     claimed = claim_next_job(db_path=tmp_env["db_path"])
@@ -384,9 +387,12 @@ async def test_unknown_model_falls_back_to_sibling(tmp_env, monkeypatch):
 
     assert result["status"] == "completed"
     assert "ran on gemini-4-neon-low" in result["stdout"]
-    assert get_job(claimed["id"], db_path=tmp_env["db_path"])["model"] == "gemini-4-neon-low"
+    row = get_job(claimed["id"], db_path=tmp_env["db_path"])
+    assert row["model"] == "gemini-4-hydrogen-low"  # caller's intent is never overwritten
+    assert row["effective_model"] == "gemini-4-neon-low"
     fb = get_model_fallbacks()["agy:gemini-4-hydrogen-low"]
-    assert fb["to"] == "gemini-4-neon-low" and fb["count"] >= 1
+    assert fb["to"] == "gemini-4-neon-low" and fb["count"] == 1 and fb["direction"] == "up"
+    assert any("MODEL_FALLBACK" in r.message and "direction=up" in r.message for r in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -412,7 +418,9 @@ async def test_stdout_text_never_triggers_fallback(tmp_env, monkeypatch):
     result = await run_job(claimed)
 
     assert result["status"] == "failed"
-    assert get_job(claimed["id"], db_path=tmp_env["db_path"])["model"] == "gemini-4-hydrogen-low"
+    row = get_job(claimed["id"], db_path=tmp_env["db_path"])
+    assert row["model"] == "gemini-4-hydrogen-low"
+    assert row["effective_model"] is None
 
 
 @pytest.mark.asyncio
@@ -421,7 +429,7 @@ async def test_claude_unknown_model_falls_back_via_stderr_marker(tmp_env, monkey
 
     script = (
         "import sys; m = sys.argv[-1]\n"
-        "if m == 'claude-sonnet-5':\n"
+        "if m in ('claude-sonnet-5', 'python3'):\n"
         "    print('There is an issue with the selected model'); sys.stderr.write('[claude-code:unrecognized_model]'); sys.exit(1)\n"
         "print('ran on ' + m)\n"
     )
@@ -429,7 +437,7 @@ async def test_claude_unknown_model_falls_back_via_stderr_marker(tmp_env, monkey
     monkeypatch.setitem(
         runner.AGENTS,
         "claude",
-        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script, model]},
+        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script] + (["--model", model] if model else [])},
     )
     monkeypatch.setattr(runner, "ensure_available", lambda name: None)
     monkeypatch.setenv("BWRAP_ENABLED", "0")
@@ -438,4 +446,93 @@ async def test_claude_unknown_model_falls_back_via_stderr_marker(tmp_env, monkey
     result = await run_job(claimed)
 
     assert result["status"] == "completed"
-    assert "ran on claude-haiku-4-5" in result["stdout"]
+    assert "ran on claude-opus-4-8" in result["stdout"]
+
+
+@pytest.mark.asyncio
+async def test_fallback_keeps_null_model_intent_and_retry_reresolves(tmp_env, monkeypatch):
+    from app.agents import get_model_fallbacks
+
+    _patch_fake_agy(monkeypatch)
+    create_job("agy", "hi", model=None, db_path=tmp_env["db_path"])  # default resolves to hydrogen-low, which the fake rejects
+    claimed = claim_next_job(db_path=tmp_env["db_path"])
+    result = await run_job(claimed)
+    row = get_job(claimed["id"], db_path=tmp_env["db_path"])
+    assert result["status"] == "completed"
+    assert row["model"] is None
+    assert row["effective_model"] == "gemini-4-neon-low"
+
+    # A retry must start from the caller's intent again, not stay pinned to the fallback.
+    schedule_retry(claimed["id"], time.time(), db_path=tmp_env["db_path"], reset_attempts=True)
+    again = claim_next_job(db_path=tmp_env["db_path"])
+    assert again["model"] is None
+    assert again["effective_model"] is None
+    await run_job(again)
+    assert get_model_fallbacks()["agy:gemini-4-hydrogen-low"]["count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_claude_without_requested_model_does_not_fall_back(tmp_env, monkeypatch):
+    import app.runner as runner
+    from app.agents import get_model_fallbacks
+
+    monkeypatch.delenv("CLAUDE_DEFAULT_MODEL", raising=False)
+    script = "import sys; sys.stderr.write('[claude-code:unrecognized_model]'); sys.exit(1)"
+    spec = runner.AGENTS["claude"]
+    monkeypatch.setitem(
+        runner.AGENTS,
+        "claude",
+        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script]},
+    )
+    monkeypatch.setattr(runner, "ensure_available", lambda name: None)
+    monkeypatch.setenv("BWRAP_ENABLED", "0")
+    monkeypatch.setattr("app.agents._MODEL_FALLBACKS", {})
+    create_job("claude", "hi", model=None, db_path=tmp_env["db_path"])
+    claimed = claim_next_job(db_path=tmp_env["db_path"])
+    result = await run_job(claimed)
+
+    assert result["status"] == "failed"
+    assert "[claude-code:unrecognized_model]" in result["stderr"]
+    assert get_model_fallbacks() == {}
+    assert get_job(claimed["id"], db_path=tmp_env["db_path"])["effective_model"] is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_fallback_spawn_skips_fallback(tmp_env, monkeypatch):
+    import app.runner as runner
+    from app.agents import get_model_fallbacks
+
+    _patch_fake_agy(monkeypatch)
+    real = runner.is_unknown_model_error
+
+    def cancel_then_detect(*args, **kwargs):
+        cancel_job(claimed["id"], db_path=tmp_env["db_path"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "is_unknown_model_error", cancel_then_detect)
+    create_job("agy", "hi", model="gemini-4-hydrogen-low", db_path=tmp_env["db_path"])
+    claimed = claim_next_job(db_path=tmp_env["db_path"])
+    result = await run_job(claimed)
+
+    assert result["status"] == "canceled"
+    assert "ran on gemini-4-neon" not in (result.get("stdout") or "")
+    assert get_model_fallbacks() == {}
+    assert get_job(claimed["id"], db_path=tmp_env["db_path"])["effective_model"] is None
+
+
+@pytest.mark.asyncio
+async def test_fallback_run_gets_remaining_timeout(tmp_env, monkeypatch):
+    # First attempt burns 1.5s of a 3s budget; the fallback only gets what is left, so the 2.5s run times out.
+    script = (
+        "import sys, time; m = sys.argv[-1]\n"
+        "if m.startswith('gemini-4-hydrogen'):\n"
+        "    time.sleep(1.5); sys.stderr.write('model %s is not recognized as a known model' % m); sys.exit(1)\n"
+        "time.sleep(2.5); print('ran on ' + m)\n"
+    )
+    _patch_fake_agy(monkeypatch, script)
+    create_job("agy", "hi", model="gemini-4-hydrogen-low", timeout=3, db_path=tmp_env["db_path"])
+    claimed = claim_next_job(db_path=tmp_env["db_path"])
+    result = await run_job(claimed)
+
+    assert result["status"] == "failed"
+    assert "timed out" in (result["error"] or "")

@@ -35,7 +35,7 @@ untrusted.**
 ## Running it
 
 ```bash
-API_KEY=dev .venv/bin/pytest -q            # 37 tests. API_KEY is REQUIRED: without it collection fails
+API_KEY=dev .venv/bin/pytest -q            # 110 tests. API_KEY is REQUIRED: without it collection fails
 API_KEY=dev ./run.sh                       # local uvicorn
 systemctl --user restart agent-api.service # the deployed unit (reads ~/.config/agent-api/env)
 ```
@@ -118,7 +118,8 @@ re-opens it.
   control that silently does nothing is worse than an absent one. Don't add another.
 - **Resolved values are persisted, then re-fed to the builder.** `main.py` stores the resolved
   `model`/`effort` on the job row and `run_job` passes that row back into the argv builder. Store a
-  default where the caller supplied nothing and you pin every job to it.
+  default where the caller supplied nothing and you pin every job to it. (The model fallback therefore
+  writes `effective_model`, never `model`.)
 - **The job's own output is an exfiltration channel.** `stdout`/`stderr` are columns on the job row
   and are returned to the caller. Anything the agent can read, it can return. Egress filtering does
   not close that path.
@@ -150,12 +151,19 @@ re-opens it.
   3. On desktop hosts, initial `agy` login or local terminal invocations must run with
      `SSH_CONNECTION=1`.
 - **Model fallback (per agent).** Each `AgentSpec` declares `models` (cheapest-first allowlist) and
-  `unknown_model_markers`; an agent with neither has no fallback. If its CLI rejects a model (marker matched on
-  stderr/error only, never stdout), `run_job` retries once on a sibling from
-  `next_fallback_model` (same provider prefix and tier, different base family, e.g. hydrogen-low -> neon-low),
-  updates the job row's `model`, logs `MODEL_FALLBACK` at WARNING, and exposes counts under `model_fallbacks`
-  in `/healthz`. Watchdogs should alert on a non-empty `model_fallbacks`: the job succeeds, so the only signal
-  that a model has died is that field or the log line. One hop only; the counters reset on restart.
+  `unknown_model_markers`; empty means no fallback for that agent (the only opt-out; there is no global
+  setting). If the CLI rejects the model (marker matched on stderr/error only, never stdout), `run_job` retries
+  once on `next_fallback_model`: same provider prefix and tier, the nearest family *after* the failed one in
+  list order (one step up, never a silent downgrade), else the nearest before it. Examples: hydrogen-low ->
+  neon-low (up), neon-low -> hydrogen-low (down). The failed model is read from the argv actually sent, so a
+  CLI that was given no `--model` gets no fallback. `jobs.model` is **never** overwritten (that would pin
+  retries, see the trap above); the model that ran goes in `jobs.effective_model` (NULL = as requested,
+  cleared at every claim) and stats group by `COALESCE(effective_model, model)`. The fallback is skipped if the
+  job was canceled meanwhile, and its run gets only the remaining part of the job's timeout. Signals: a
+  `MODEL_FALLBACK ... direction=up|down` WARNING log and `model_fallbacks` in `/healthz` keyed `agent:model`
+  (`to`, `count`, `last_at`, `direction`). Watchdogs should alert on a non-empty `model_fallbacks`, especially
+  `direction=up` (cost): the job succeeds, so that is the only sign a model has died. One hop only; counters
+  reset on restart; `/v1/sessions` has no fallback yet.
 - **Virtualenv dependency residual drift.** `requirements.txt` and `requirements-dev.txt` define
   the exact runtime closure. The running host virtualenv retains residual extra packages (such as
   `gTTS`, `pillow`, `reportlab`, `requests`, `urllib3`, `charset-normalizer`,
