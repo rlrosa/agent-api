@@ -60,12 +60,20 @@ def find_declared_attachments(prompt: str, workspace_path: str) -> List[str]:
 
 
 
-def _argv_model(argv: Optional[List[str]]) -> Optional[str]:
-    """The value following --model in an argv list, or None."""
-    if argv and "--model" in argv:
-        idx = argv.index("--model") + 1
-        if idx < len(argv):
-            return argv[idx]
+def _argv_model(argv: Optional[List[str]], agent_name: str) -> Optional[str]:
+    """Return the model option from an unwrapped agent command."""
+    value_options = {"--effort", "--add-dir", "--output-format", "--allowed-tools", "--permission-mode"}
+    if agent_name == "agy":
+        # Agy takes the prompt as a value; Claude's -p is a flag and reads stdin.
+        value_options.add("-p")
+    args = iter(argv[1:] if argv else ())
+    for arg in args:
+        if arg == "--":
+            break
+        if arg == "--model":
+            return next(args, None)
+        if arg in value_options:
+            next(args, None)
     return None
 
 
@@ -237,6 +245,7 @@ async def run_job(
     job: Dict[str, Any],
     custom_argv: Optional[List[str]] = None,
     _fallback_from: Optional[str] = None,
+    _deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
     settings = get_settings()
     job_id = job["id"]
@@ -310,7 +319,6 @@ async def run_job(
             )
 
     timeout = job.get("timeout") or settings.job_timeout
-    run_started = time.monotonic()
     status = "failed"
     exit_code = None
     stdout_str = None
@@ -323,7 +331,10 @@ async def run_job(
     cost_usd = None
 
     proc = None
+    deadline = _deadline if _deadline is not None else time.monotonic() + float(timeout)
     try:
+        if deadline <= time.monotonic():
+            raise asyncio.TimeoutError
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=workspace_path,
@@ -334,10 +345,18 @@ async def run_job(
             start_new_session=True,
         )
         ACTIVE_PROCESSES[job_id] = proc
+        if _fallback_from is not None:
+            fallback_model = job["model"]
+            direction = model_fallback_direction(agent_name, _fallback_from, fallback_model)
+            logger.warning(
+                f"MODEL_FALLBACK job={job_id} agent={agent_name} unavailable_model={_fallback_from} "
+                f"fallback_model={fallback_model} direction={direction}: agent rejected the model; retrying once"
+            )
+            record_model_fallback(agent_name, _fallback_from, fallback_model)
 
         stdout_data, stderr_data = await asyncio.wait_for(
             proc.communicate(input=stdin_bytes),
-            timeout=float(timeout),
+            timeout=deadline - time.monotonic(),
         )
 
         stdout_str = stdout_data.decode("utf-8", errors="replace")
@@ -400,7 +419,7 @@ async def run_job(
 
                         # Fallback to configured prices (in USD per 1M tokens) if upstream cost is absent
                         if cost_usd is None:
-                            executed_model = _argv_model(argv)
+                            executed_model = _argv_model(raw_argv if custom_argv is None else custom_argv, agent_name)
                             if not executed_model and job.get("model"):
                                 executed_model = job.get("model")
 
@@ -493,7 +512,6 @@ async def run_job(
         # it is what was actually rejected (tier stripped when effort is set; absent if none was sent).
         failed_model = None
         fallback_model = None
-        fallback_timeout = None
         if (
             status == "failed"
             and custom_argv is None
@@ -501,15 +519,14 @@ async def run_job(
             and _fallback_from is None
             and is_unknown_model_error(agent_name, stderr_str, error_msg)
         ):
-            failed_model = _argv_model(raw_argv)
+            failed_model = _argv_model(raw_argv, agent_name)
             fallback_model = next_fallback_model(agent_name, failed_model) if failed_model else None
         if fallback_model:
             current = get_job(job_id, db_path=job.get("db_path"))
-            fallback_timeout = float(timeout) - (time.monotonic() - run_started)
             if current and current.get("status") == "canceled":
                 logger.info(f"Job {job_id} canceled; skipping model fallback to {fallback_model}")
                 fallback_model = None
-            elif fallback_timeout < 1.0:
+            elif deadline <= time.monotonic():
                 logger.warning(f"Job {job_id} has no time budget left for model fallback to {fallback_model}")
                 fallback_model = None
 
@@ -521,20 +538,15 @@ async def run_job(
             shutil.rmtree(get_upload_staging_dir(workspace_path), ignore_errors=True)
 
     if fallback_model:
-        direction = model_fallback_direction(agent_name, failed_model, fallback_model)
-        logger.warning(
-            f"MODEL_FALLBACK job={job_id} agent={agent_name} unavailable_model={failed_model} "
-            f"fallback_model={fallback_model} direction={direction}: agent rejected the model; retrying once"
-        )
-        record_model_fallback(agent_name, failed_model, fallback_model)
-        set_job_effective_model(job_id, fallback_model, db_path=job.get("db_path"))
-        # In-memory only: the stored job row keeps the caller's model and timeout. The remaining
-        # budget keeps the whole job within its timeout (the stuck-job sweep assumes one run).
+        # Keep the stored model and timeout; both attempts share one execution deadline.
         return await run_job(
-            {**job, "model": fallback_model, "timeout": fallback_timeout},
-            custom_argv,
+            {**job, "model": fallback_model},
             _fallback_from=failed_model,
+            _deadline=deadline,
         )
+
+    if _fallback_from is not None and proc is not None:
+        set_job_effective_model(job_id, job["model"], db_path=job.get("db_path"))
 
     result = finish_job(
         job_id=job_id,

@@ -353,7 +353,7 @@ async def test_claude_upstream_cost_reporting(tmp_env):
 
 
 FAKE_AGY = (
-    "import sys; m = sys.argv[sys.argv.index('--model') + 1]\n"
+    "import sys; m = sys.argv[-1]\n"
     "if m.startswith('gemini-4-hydrogen'):\n"
     "    sys.stderr.write('error: invalid model selection (--model \"%s\"): model %s is not recognized as a known model' % (m, m)); sys.exit(1)\n"
     "print('ran on ' + m)\n"
@@ -368,7 +368,7 @@ def _patch_fake_agy(monkeypatch, script=FAKE_AGY):
     monkeypatch.setitem(
         runner.AGENTS,
         "agy",
-        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script, "--model", resolve_model("agy", model)]},
+        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script, "-p", prompt, "--model", resolve_model("agy", model)]},
     )
     monkeypatch.setattr(runner, "ensure_available", lambda name: None)
     monkeypatch.setenv("BWRAP_ENABLED", "0")
@@ -376,12 +376,13 @@ def _patch_fake_agy(monkeypatch, script=FAKE_AGY):
 
 
 @pytest.mark.asyncio
-async def test_unknown_model_falls_back_to_sibling(tmp_env, monkeypatch, caplog):
+@pytest.mark.parametrize("prompt", ["hi", "--model"])
+async def test_unknown_model_falls_back_to_sibling(tmp_env, monkeypatch, caplog, prompt):
     from app.agents import get_model_fallbacks
 
     caplog.set_level("WARNING")
     _patch_fake_agy(monkeypatch)
-    create_job("agy", "hi", model="gemini-4-hydrogen-low", db_path=tmp_env["db_path"])
+    create_job("agy", prompt, model="gemini-4-hydrogen-low", db_path=tmp_env["db_path"])
     claimed = claim_next_job(db_path=tmp_env["db_path"])
     result = await run_job(claimed)
 
@@ -437,7 +438,7 @@ async def test_claude_unknown_model_falls_back_via_stderr_marker(tmp_env, monkey
     monkeypatch.setitem(
         runner.AGENTS,
         "claude",
-        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script] + (["--model", model] if model else [])},
+        {**spec, "argv_builder": lambda prompt, model=None, effort=None, workspace_path=None: ["python3", "-c", script, "-p"] + (["--model", model] if model else [])},
     )
     monkeypatch.setattr(runner, "ensure_available", lambda name: None)
     monkeypatch.setenv("BWRAP_ENABLED", "0")
@@ -536,3 +537,54 @@ async def test_fallback_run_gets_remaining_timeout(tmp_env, monkeypatch):
 
     assert result["status"] == "failed"
     assert "timed out" in (result["error"] or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setup_time", [2.5, 3.0])
+async def test_fallback_setup_uses_original_deadline(tmp_env, monkeypatch, setup_time):
+    from types import SimpleNamespace
+    import app.runner as runner
+    from app.agents import get_model_fallbacks
+
+    _patch_fake_agy(monkeypatch)
+    now = 100.0
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now))
+    wrap = runner.wrap_cmd_with_bwrap
+    spawned = []
+    timeouts = []
+    spawn = asyncio.create_subprocess_exec
+    wait_for = asyncio.wait_for
+
+    def delayed_wrap(argv, *args):
+        nonlocal now
+        if argv[-1] == "gemini-4-neon-low":
+            now += setup_time
+        return wrap(argv, *args)
+
+    async def track_spawn(*argv, **kwargs):
+        spawned.append(argv[-1])
+        return await spawn(*argv, **kwargs)
+
+    async def track_timeout(awaitable, timeout):
+        timeouts.append(timeout)
+        return await wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(runner, "wrap_cmd_with_bwrap", delayed_wrap)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", track_spawn)
+    monkeypatch.setattr(asyncio, "wait_for", track_timeout)
+    create_job("agy", "hi", model="gemini-4-hydrogen-low", timeout=3, db_path=tmp_env["db_path"])
+    claimed = claim_next_job(db_path=tmp_env["db_path"])
+    result = await run_job(claimed)
+
+    if setup_time < 3:
+        assert spawned == ["gemini-4-hydrogen-low", "gemini-4-neon-low"]
+        assert timeouts == [3, 0.5]
+        assert result["status"] == "completed"
+        assert result["effective_model"] == "gemini-4-neon-low"
+    else:
+        assert spawned == ["gemini-4-hydrogen-low"]
+        assert timeouts == [3]
+        assert result["status"] == "failed"
+        assert "timed out after 3s" in result["error"]
+        assert result["effective_model"] is None
+        assert get_model_fallbacks() == {}
