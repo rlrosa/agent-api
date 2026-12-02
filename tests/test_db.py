@@ -204,3 +204,58 @@ def test_concurrent_claim(tmp_db_path):
     # 2. Number of distinct claimed IDs equals total claims (no double claim)
     distinct_ids = set(claimed_results)
     assert len(distinct_ids) == NUM_JOBS
+
+
+def _fresh_db(tmp_path):
+    path = str(tmp_path / "eff.db")
+    init_db(path)
+    return path
+
+
+def test_init_db_adds_effective_model_idempotently(tmp_path):
+    import sqlite3
+
+    path = _fresh_db(tmp_path)
+    job = create_job("agy", "p", model="gemini-4-hydrogen-low", db_path=path)
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE jobs DROP COLUMN effective_model")
+    conn.commit()
+    conn.close()
+
+    init_db(path)
+    init_db(path)  # idempotent
+
+    conn = sqlite3.connect(path)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()]
+    conn.close()
+    assert "effective_model" in cols
+    assert get_job(job["id"], db_path=path)["model"] == "gemini-4-hydrogen-low"
+
+
+def test_claim_clears_effective_model_and_keeps_model(tmp_path):
+    from app.db import set_job_effective_model
+
+    path = _fresh_db(tmp_path)
+    job = create_job("agy", "p", model=None, db_path=path)
+    claim_next_job(db_path=path)
+    set_job_effective_model(job["id"], "gemini-4-neon-low", db_path=path)
+    assert get_job(job["id"], db_path=path)["effective_model"] == "gemini-4-neon-low"
+    finish_job(job["id"], status="failed", db_path=path)
+    schedule_retry(job["id"], time.time(), db_path=path)
+    again = claim_next_job(db_path=path)
+    assert again["effective_model"] is None
+    assert again["model"] is None
+
+
+def test_model_stats_group_by_effective_model(tmp_path):
+    from app.db import set_job_effective_model
+    from app.stats import get_model_stats
+
+    path = _fresh_db(tmp_path)
+    job = create_job("agy", "p", model="gemini-4-hydrogen-low", db_path=path)
+    claim_next_job(db_path=path)
+    set_job_effective_model(job["id"], "gemini-4-neon-low", db_path=path)
+    finish_job(job["id"], status="completed", db_path=path)
+    models = {(r["agent"], r["model"]) for r in get_model_stats(db_path=path)}
+    assert ("agy", "gemini-4-neon-low") in models
+    assert ("agy", "gemini-4-hydrogen-low") not in models
