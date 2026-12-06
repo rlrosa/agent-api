@@ -841,6 +841,58 @@ def test_legacy_argon_aliases_resolve_to_neon():
     assert resolve_model("agy", "gemini-4-argon-high") == "gemini-4-neon-high"
 
 
+def test_next_fallback_model_stays_in_provider_and_tier():
+    from app.agents import next_fallback_model
+
+    # Nearest family after the failed one (one step up), else nearest before it
+    assert next_fallback_model("agy", "gemini-4-hydrogen-low") == "gemini-4-neon-low"
+    assert next_fallback_model("agy", "gemini-4-neon-high") == "gemini-4-hydrogen-high"
+    assert next_fallback_model("agy", "gemini-4-hydrogen") == "gemini-4-neon"
+    assert next_fallback_model("agy", "claude-sonnet-5-5-low") == "claude-opus-5-5-low"
+    assert next_fallback_model("agy", "claude-opus-5-5-low") == "claude-sonnet-5-5-low"
+    assert next_fallback_model("agy", "gpt-oss-120b") is None
+    assert next_fallback_model("agy", "gemini-9-unknown-low") is None
+    # Generic: driven by each agent's spec.models, not hardcoded to agy
+    assert next_fallback_model("claude", "claude-haiku-4-5") == "claude-sonnet-5"
+    assert next_fallback_model("claude", "claude-sonnet-5") == "claude-opus-4-8"
+    assert next_fallback_model("claude", "claude-opus-4-8") == "claude-opus-5"
+    assert next_fallback_model("claude", "claude-opus-5") == "claude-opus-4-8"  # top of list: nearest before
+    assert next_fallback_model("codex", "anything") is None
+    assert next_fallback_model("nonexistent", "x") is None
+
+
+def test_model_fallback_direction():
+    from app.agents import model_fallback_direction
+
+    assert model_fallback_direction("agy", "gemini-4-hydrogen-low", "gemini-4-neon-low") == "up"
+    assert model_fallback_direction("agy", "gemini-4-neon-low", "gemini-4-hydrogen-low") == "down"
+    assert model_fallback_direction("claude", "claude-opus-5", "claude-opus-4-8") == "down"
+    assert model_fallback_direction("claude", "claude-haiku-4-5", "claude-sonnet-5") == "up"
+    assert model_fallback_direction("agy", "gemini-4-neon-low", "gemini-4-neon-high") == "same"
+
+
+def test_healthz_reports_fallback_direction(monkeypatch):
+    import app.agents as agents_mod
+
+    monkeypatch.setattr(agents_mod, "_MODEL_FALLBACKS", {})
+    agents_mod.record_model_fallback("agy", "gemini-4-hydrogen-low", "gemini-4-neon-low")
+    client = TestClient(app)
+    entry = client.get("/healthz").json()["model_fallbacks"]["agy:gemini-4-hydrogen-low"]
+    assert entry["to"] == "gemini-4-neon-low"
+    assert entry["count"] == 1
+    assert entry["direction"] == "up"
+    assert isinstance(entry["last_at"], float)
+
+
+def test_unknown_model_markers_are_per_agent():
+    from app.agents import is_unknown_model_error
+
+    assert is_unknown_model_error("agy", "model x is not recognized as a known model")
+    assert not is_unknown_model_error("claude", "model x is not recognized as a known model")
+    assert is_unknown_model_error("claude", "[claude-code:unrecognized_model] {}")
+    assert not is_unknown_model_error("codex", "invalid model selection")
+
+
 def test_legacy_default_model_override_is_aliased(monkeypatch):
     from app.agents import resolve_model
 

@@ -3,6 +3,8 @@ import logging
 import os
 import shutil
 import sys
+import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 from pydantic import BaseModel, Field
 from app.config import get_settings
@@ -17,6 +19,11 @@ class AgentSpec(BaseModel):
     supports_model_flag: bool
     default_model: Optional[str] = None
     default_flags: str = ""
+    # Model fallback: ordered (cheapest-first) allowlist and the stderr/error phrases that
+    # mean "the CLI rejected the model". Empty `models` or markers => no fallback for this agent
+    # (this is the per-agent opt-out; there is deliberately no global setting).
+    models: List[str] = Field(default_factory=list)
+    unknown_model_markers: List[str] = Field(default_factory=list)
 
 
 # Note: The ordering of VALID_AGY_MODELS and VALID_CLAUDE_MODELS is load-bearing
@@ -135,6 +142,85 @@ def resolve_model(agent: str, raw_model: Optional[str]) -> str:
 
     # Safe fallback: no match or poor match lands on default model
     return default
+
+
+_MODEL_FALLBACKS: Dict[str, Dict[str, Any]] = {}
+_MODEL_FALLBACKS_LOCK = threading.Lock()
+
+
+def _agent_spec(agent: str) -> Optional[AgentSpec]:
+    entry = AGENTS.get(agent)
+    return entry["spec"] if entry else None
+
+
+def is_unknown_model_error(agent: str, *texts: Optional[str]) -> bool:
+    """True if the agent's CLI rejected the model name, per that agent's markers.
+    Callers must pass stderr/error only, never stdout (agent output is data)."""
+    spec = _agent_spec(agent)
+    if not spec or not spec.unknown_model_markers:
+        return False
+    blob = "\n".join(t for t in texts if t).lower()
+    return any(m.lower() in blob for m in spec.unknown_model_markers)
+
+
+def _provider_families(spec: AgentSpec, provider: str) -> List[str]:
+    """Distinct tier-stripped base families of one provider, in allowlist (cheapest-first) order."""
+    fams: List[str] = []
+    for m in spec.models:
+        base = strip_model_tier(m)
+        if m.split("-", 1)[0] == provider and base not in fams:
+            fams.append(base)
+    return fams
+
+
+def next_fallback_model(agent: str, failed_model: str) -> Optional[str]:
+    """
+    Pick the replacement for a model the agent no longer recognises, from that agent's own
+    `spec.models`. Rule: same provider prefix (never cross vendors), same tier suffix, and the
+    NEAREST family after the failed one in the cheapest-first list (one step up in price, never a
+    silent downgrade); if there is none, the nearest family before it.
+    Returns a literal from the allowlist or None.
+    """
+    spec = _agent_spec(agent)
+    if not spec or not spec.models:
+        return None
+    base = strip_model_tier(failed_model)
+    tier = failed_model[len(base):]  # "-low" / "" ...
+    fams = _provider_families(spec, failed_model.split("-", 1)[0])
+    if base not in fams:
+        return None
+    i = fams.index(base)
+    for cand_base in fams[i + 1:] + fams[:i][::-1]:
+        cand = cand_base + tier
+        if cand in spec.models:
+            return cand
+    return None
+
+
+def model_fallback_direction(agent: str, failed_model: str, used_model: str) -> str:
+    """'up' (pricier), 'down' (cheaper) or 'same', from allowlist order (cheapest-first)."""
+    spec = _agent_spec(agent)
+    if not spec:
+        return "same"
+    fams = _provider_families(spec, failed_model.split("-", 1)[0])
+    fb, ub = strip_model_tier(failed_model), strip_model_tier(used_model)
+    if fb not in fams or ub not in fams or fb == ub:
+        return "same"
+    return "up" if fams.index(ub) > fams.index(fb) else "down"
+
+
+def record_model_fallback(agent: str, failed: str, used: str) -> None:
+    # Called from the event loop and guarded by a lock; bounded by (agents x allowlist size) keys.
+    direction = model_fallback_direction(agent, failed, used)
+    with _MODEL_FALLBACKS_LOCK:
+        entry = _MODEL_FALLBACKS.setdefault(f"{agent}:{failed}", {"to": used, "count": 0, "last_at": 0.0})
+        entry.update(to=used, last_at=time.time(), direction=direction)
+        entry["count"] += 1
+
+
+def get_model_fallbacks() -> Dict[str, Dict[str, Any]]:
+    with _MODEL_FALLBACKS_LOCK:
+        return {k: dict(v) for k, v in _MODEL_FALLBACKS.items()}
 
 
 def resolve_effort(raw_effort: Optional[str]) -> str:
@@ -310,6 +396,11 @@ AGENTS: Dict[str, Dict] = {
             supports_model_flag=True,
             default_model=None,
             default_flags="--sandbox",
+            models=VALID_AGY_MODELS,
+            unknown_model_markers=[
+                "is not recognized as a known model",
+                "invalid model selection",
+            ],
         ),
         "argv_builder": build_agy_argv,
         "session_argv_builder": build_agy_session_argv,
@@ -322,6 +413,9 @@ AGENTS: Dict[str, Dict] = {
             supports_model_flag=True,
             default_model=None,
             default_flags="--allowed-tools View,Read --permission-mode dontAsk",
+            models=VALID_CLAUDE_MODELS,
+            # The human-readable error goes to stdout; this marker is the stderr one.
+            unknown_model_markers=["[claude-code:unrecognized_model]"],
         ),
         "argv_builder": build_claude_argv,
         "session_argv_builder": build_claude_session_argv,

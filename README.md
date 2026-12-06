@@ -251,6 +251,11 @@ When accessed by a key with `stats` scope (without `admin` scope), the dashboard
 curl -s http://127.0.0.1:8090/healthz | jq .
 ```
 
+`model_fallbacks` is empty normally. If an agent CLI rejects a model and the job is retried on a sibling, it lists
+`"agy:gemini-4-hydrogen-low": {"to": "gemini-4-neon-low", "count": 3, "last_at": 1764600000.0, "direction": "up"}`.
+Alert on it (`direction: "up"` means a pricier model). The job row keeps your requested `model` and reports the model
+that ran as `effective_model` (null when no fallback happened).
+
 ### 2. Submit Text Job (Wait for Completion)
 `POST /v1/jobs`
 
