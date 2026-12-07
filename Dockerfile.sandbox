@@ -1,0 +1,57 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    git \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Match the host service user's identity and home mount targets.
+ARG HOST_USER=rrosa
+ARG HOST_UID=1000
+ARG HOST_GID=1000
+ARG HOST_HOME=/home/${HOST_USER}
+
+RUN set -e; \
+    if ! getent group "${HOST_GID}" >/dev/null; then \
+        groupadd -g "${HOST_GID}" "${HOST_USER}"; \
+    fi; \
+    if existing_user="$(getent passwd "${HOST_UID}" | cut -d: -f1)" && [ -n "${existing_user}" ]; then \
+        if [ "${existing_user}" != "${HOST_USER}" ]; then \
+            usermod -l "${HOST_USER}" "${existing_user}"; \
+        fi; \
+        usermod -d "${HOST_HOME}" -g "${HOST_GID}" "${HOST_USER}"; \
+    else \
+        useradd -m -d "${HOST_HOME}" -u "${HOST_UID}" -g "${HOST_GID}" -s /bin/bash "${HOST_USER}"; \
+    fi; \
+    mkdir -p \
+        "${HOST_HOME}/.gemini/antigravity-cli/brain" \
+        "${HOST_HOME}/.gemini/antigravity-cli/conversations" \
+        "${HOST_HOME}/.gemini/antigravity-cli/cache" \
+        "${HOST_HOME}/.gemini/antigravity-cli/log" \
+        "${HOST_HOME}/.gemini/config" \
+        "${HOST_HOME}/.claude" \
+        /var/tmp/agent-api/jobs \
+        /var/tmp/agent-api/sessions && \
+    chown -R "${HOST_UID}:${HOST_GID}" "${HOST_HOME}" /var/tmp/agent-api
+
+USER ${HOST_USER}
+WORKDIR ${HOST_HOME}
+ENV HOME=${HOST_HOME}
+ENV PATH="/usr/local/bin:${HOST_HOME}/.local/bin:${PATH}"
+ENV SSH_CONNECTION=1
+
+# Install Antigravity CLI (agy) and Claude Code (claude) via official install scripts
+RUN bash -o pipefail -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash && curl -fsSL https://claude.ai/install.sh | bash'
+
+USER root
+RUN install -m 0755 "${HOST_HOME}/.local/bin/agy" /usr/local/bin/agy && \
+    install -m 0755 "${HOST_HOME}/.local/bin/claude" /usr/local/bin/claude
+
+USER ${HOST_USER}
+RUN test -x /usr/local/bin/agy && test -x /usr/local/bin/claude
+WORKDIR /var/tmp/agent-api/jobs
