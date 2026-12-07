@@ -14,6 +14,7 @@ from app.sandbox import (
     OpenShellBackend,
     check_confinement,
     get_sandbox_backend,
+    prepare_sandbox_stdin,
     sanitize_sandbox_name,
     strip_openshell_banner,
 )
@@ -229,8 +230,22 @@ def test_openshell_backend_wrap_and_fail_closed(sandbox_env, monkeypatch, tmp_pa
     assert not any("history.jsonl" in s for s in mount_sources)
     assert not any("conversation_summaries.db" in s for s in mount_sources)
 
+    assert "--env-from" in wrapped
+    assert f"AGENT_API_WORKDIR={os.path.abspath(ws)}" in wrapped
+
     sep_idx = wrapped.index("--")
-    assert wrapped[sep_idx + 1 :] == ["agy", "-p", "hello"]
+    post_sep = wrapped[sep_idx + 1 :]
+    assert post_sep[:2] == ["python3", "-c"]
+    assert post_sep[3:] == ["agy", "-p", "hello"]
+
+    # Verify prepare_sandbox_stdin stages single-shot stdin to workspace file with 0600 perms
+    staged_res = prepare_sandbox_stdin(b"secret stdin payload", ws)
+    assert staged_res is None
+    staged_file = os.path.join(ws, ".agent-api-stdin")
+    assert os.path.exists(staged_file)
+    assert oct(os.stat(staged_file).st_mode & 0o777) == "0o600"
+    with open(staged_file, "rb") as f:
+        assert f.read() == b"secret stdin payload"
 
 
 @pytest.mark.asyncio
@@ -307,3 +322,63 @@ async def test_openshell_delete_failure_is_reported_and_process_reaped(
 
     assert children[0].returncode == (-9 if hang else 1)
     assert ("timed out" if hang else "exited with code 1: delete rejected") in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_openshell_model_fallback_uses_distinct_sandbox_names(sandbox_env, monkeypatch, tmp_path):
+    """When a model fallback retry occurs inside run_job under OpenShell, the retry
+    must use a distinct sandbox name (avoiding async-delete collision) and delete both."""
+    bin_dir = tmp_path / "fake_fb_bin"
+    bin_dir.mkdir(exist_ok=True)
+    log_file = tmp_path / "openshell_fb_calls.log"
+    fake_openshell = bin_dir / "openshell"
+    fake_agy = bin_dir / "agy"
+
+    fake_openshell.write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo \"$*\" >> {log_file}\n"
+        "if [ \"$1\" = \"sandbox\" ] && [ \"$2\" = \"create\" ]; then\n"
+        "  while [ $# -gt 0 ]; do\n"
+        "    if [ \"$1\" = \"--\" ]; then shift; exec \"$@\"; fi\n"
+        "    shift\n"
+        "  done\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    fake_openshell.chmod(fake_openshell.stat().st_mode | stat.S_IEXEC)
+
+    fake_agy.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"$*\" == *\"gemini-4-hydrogen-low\"* ]]; then\n"
+        "  echo 'Error: gemini-4-hydrogen-low is not recognized as a known model' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "echo '{\"status\":\"SUCCESS\",\"response\":\"fallback ok\"}'\n"
+        "exit 0\n"
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    monkeypatch.setenv("SANDBOX_BACKEND", "openshell")
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+
+    job = create_job(
+        "agy",
+        "Fallback sandbox collision test",
+        model="gemini-4-hydrogen-low",
+        db_path=sandbox_env["db_path"],
+    )
+    claimed = claim_next_job(db_path=sandbox_env["db_path"])
+    res = await run_job(claimed)
+    assert res["status"] == "completed"
+    assert res["stdout"] == "fallback ok"
+
+    calls = log_file.read_text().splitlines()
+    primary_name = sanitize_sandbox_name(job["id"], "")
+    fallback_name = sanitize_sandbox_name(f"{job['id']}-fb", "")
+    assert primary_name != fallback_name
+    assert len(fallback_name) <= 19
+    assert any(f"sandbox create --name {primary_name}" in c for c in calls)
+    assert any(f"sandbox delete {primary_name}" in c for c in calls)
+    assert any(f"sandbox create --name {fallback_name}" in c for c in calls)
+    assert any(f"sandbox delete {fallback_name}" in c for c in calls)
+

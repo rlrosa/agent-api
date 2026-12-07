@@ -42,6 +42,24 @@ _OPENSHELL_BANNER_LINE_RE = re.compile(
     r")$"
 )
 
+_OPENSHELL_STDIN_FILENAME = ".agent-api-stdin"
+
+# Static in-container bootstrap (never interpolates caller input):
+# 1. chdirs into AGENT_API_WORKDIR (matching bwrap --chdir <workspace_path>)
+# 2. If single-shot stdin was staged to .agent-api-stdin, opens + unlinks + dup2s onto fd 0
+#    so commands reading until EOF (e.g. `claude -p`) get kernel EOF instead of hanging on
+#    OpenShell v0.1.10's russh relay (which does not forward SSH_MSG_CHANNEL_EOF).
+# 3. Replaces python3 in-place via os.execvp so OpenShell's OPA binary policy sees the real CLI.
+_OPENSHELL_EXEC_SHIM = (
+    'import os,sys; '
+    'w=os.environ.get("AGENT_API_WORKDIR"); '
+    'os.chdir(w) if w and os.path.isdir(w) else None; '
+    f'p="{_OPENSHELL_STDIN_FILENAME}"; '
+    '(fd:=os.open(p,os.O_RDONLY),os.unlink(p),os.dup2(fd,0),os.close(fd)) '
+    'if os.path.exists(p) else None; '
+    'os.execvp(sys.argv[1],sys.argv[1:])'
+)
+
 
 def sanitize_sandbox_name(raw_id: Optional[str], workspace_path: str) -> str:
     """
@@ -109,6 +127,9 @@ class NoopSandboxBackend:
 
     def clean_stdout(self, stdout_str: Optional[str]) -> Optional[str]:
         return stdout_str
+
+    def prepare_stdin(self, stdin_bytes: Optional[bytes], workspace_path: str) -> Optional[bytes]:
+        return stdin_bytes
 
     async def cleanup_job(self, job_id: str) -> None:
         return None
@@ -242,6 +263,9 @@ class BwrapBackend:
     def clean_stdout(self, stdout_str: Optional[str]) -> Optional[str]:
         return stdout_str
 
+    def prepare_stdin(self, stdin_bytes: Optional[bytes], workspace_path: str) -> Optional[bytes]:
+        return stdin_bytes
+
     async def cleanup_job(self, job_id: str) -> None:
         return None
 
@@ -350,12 +374,24 @@ class OpenShellBackend:
 
         sandbox_name = sanitize_sandbox_name(job_id, workspace_path)
         policy_path = os.path.abspath(os.path.expanduser(self.settings.openshell_policy_path))
+        abs_ws = os.path.abspath(workspace_path)
         mounts = self._build_mounts(workspace_path, agent)
         driver_config = {
             "docker": {
                 "mounts": mounts,
             }
         }
+
+        env_flags: List[str] = [
+            "--env-from", "HOME",
+            "--env-from", "SSH_CONNECTION",
+            "--env", f"AGENT_API_WORKDIR={abs_ws}",
+        ]
+        if self.settings.passthrough_env:
+            for raw_key in self.settings.passthrough_env.split(","):
+                key = raw_key.strip()
+                if key and key not in ("HOME", "SSH_CONNECTION", "DBUS_SESSION_BUS_ADDRESS"):
+                    env_flags.extend(["--env-from", key])
 
         openshell_cmd = [
             openshell_path,
@@ -368,15 +404,31 @@ class OpenShellBackend:
             "--policy",
             policy_path,
             "--no-tty",
+            *env_flags,
             "--driver-config-json",
             json.dumps(driver_config, separators=(",", ":")),
             "--",
+            "python3",
+            "-c",
+            _OPENSHELL_EXEC_SHIM,
             *cmd,
         ]
         return openshell_cmd
 
     def clean_stdout(self, stdout_str: Optional[str]) -> Optional[str]:
         return strip_openshell_banner(stdout_str)
+
+    def prepare_stdin(self, stdin_bytes: Optional[bytes], workspace_path: str) -> Optional[bytes]:
+        if stdin_bytes is None or not shutil.which("openshell"):
+            return stdin_bytes
+        os.makedirs(workspace_path, exist_ok=True)
+        stdin_path = os.path.join(workspace_path, _OPENSHELL_STDIN_FILENAME)
+        fd = os.open(stdin_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, stdin_bytes)
+        finally:
+            os.close(fd)
+        return None
 
     async def cleanup_job(self, job_id: str) -> None:
         if not job_id:
@@ -445,6 +497,10 @@ def wrap_command(
 
 def clean_sandbox_stdout(stdout_str: Optional[str]) -> Optional[str]:
     return get_sandbox_backend().clean_stdout(stdout_str)
+
+
+def prepare_sandbox_stdin(stdin_bytes: Optional[bytes], workspace_path: str) -> Optional[bytes]:
+    return get_sandbox_backend().prepare_stdin(stdin_bytes, workspace_path)
 
 
 async def cleanup_sandbox_job(job_id: str) -> None:

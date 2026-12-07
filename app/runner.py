@@ -23,6 +23,7 @@ from app.sandbox import (
     check_confinement,
     clean_sandbox_stdout,
     cleanup_sandbox_job,
+    prepare_sandbox_stdin,
     wrap_command,
 )
 
@@ -158,6 +159,7 @@ async def run_job(
 ) -> Dict[str, Any]:
     settings = get_settings()
     job_id = job["id"]
+    sandbox_id = f"{job_id}-fb" if _fallback_from else job_id
     agent_name = job["agent"]
 
     work_root = settings.work_root
@@ -172,7 +174,7 @@ async def run_job(
 
     if custom_argv is not None:
         try:
-            argv = wrap_cmd_with_bwrap(custom_argv, workspace_path, agent_name, job_id=job_id)
+            argv = wrap_cmd_with_bwrap(custom_argv, workspace_path, agent_name, sandbox_id)
         except RuntimeError as conf_err:
             logger.error(f"Job {job_id} confinement error: {conf_err}")
             return finish_job(
@@ -205,7 +207,7 @@ async def run_job(
         )
 
         try:
-            argv = wrap_cmd_with_bwrap(raw_argv, workspace_path, agent_name, job_id=job_id)
+            argv = wrap_cmd_with_bwrap(raw_argv, workspace_path, agent_name, sandbox_id)
         except RuntimeError as conf_err:
             logger.error(f"Job {job_id} confinement error: {conf_err}")
             return finish_job(
@@ -219,7 +221,7 @@ async def run_job(
 
 
         if spec.prompt_delivery == "stdin":
-            stdin_bytes = prompt.encode("utf-8")
+            stdin_bytes = prepare_sandbox_stdin(prompt.encode("utf-8"), workspace_path)
         else:
             stdin_bytes = None
 
@@ -415,7 +417,7 @@ async def run_job(
 
     finally:
         ACTIVE_PROCESSES.pop(job_id, None)
-        await cleanup_sandbox_job(job_id)
+        await cleanup_sandbox_job(sandbox_id)
         # Defer workspace deletion if job will be retried (F1)
         attempts = job.get("attempts", 1)
         max_attempts = settings.max_attempts

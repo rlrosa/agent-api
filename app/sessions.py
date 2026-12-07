@@ -754,7 +754,7 @@ class SessionManager:
                 raw_argv = builder(model=model, effort=effort, workspace_path=workspace_path)
 
             try:
-                argv = wrap_cmd_with_bwrap(raw_argv, workspace_path, agent, job_id=session_id)
+                argv = wrap_cmd_with_bwrap(raw_argv, workspace_path, agent, session_id)
             except RuntimeError as conf_err:
                 shutil.rmtree(workspace_path, ignore_errors=True)
                 logger.error(f"Session {session_id} confinement error: {conf_err}")
