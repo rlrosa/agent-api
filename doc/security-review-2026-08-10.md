@@ -295,7 +295,7 @@ Verified by the reviewer against the real builders across 24 input combinations 
 outside the hardcoded sets**. Omit-when-unspecified is preserved: a caller who supplies neither
 value gets no `--model` / `--effort` flag on the `claude` path, so the CLI picks its own default.
 
-The supported claude set is `claude-haiku-4-5`, `claude-sonnet-5`, `claude-opus-4-8`,
+The supported claude set is `claude-haiku-4-5`, `claude-haiku-5-5`, `claude-sonnet-5`, `claude-opus-4-8`,
 `claude-opus-5`, ordered cheapest first, defaulting to `claude-sonnet-5`. `claude-fable-5` is
 deliberately excluded — it is the most expensive tier and a poor target for unmatched input to
 land on; it also requires usage credits on this host, confirmed by invoking the CLI directly.
