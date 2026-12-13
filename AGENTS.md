@@ -24,7 +24,7 @@ untrusted.**
 | `app/ratelimit.py` | The 5-layer rate-limit classifier and AIMD concurrency manager |
 | `app/dispatcher.py` | The claim/run loop; drives AIMD backoff/recovery |
 | `app/attachments.py` | URL fetching, the SSRF guard, filename sanitisation |
-| `app/sessions.py` | Warm multi-turn session runtime, stream-json drivers, FIFO lock, idle reaper |
+| `app/sessions.py` | Warm multi-turn session runtime, stream-json drivers, FIFO lock, idle reaper, SSE progress events (`TurnEventSink`) |
 | `app/db.py` | SQLite access. Every job query must be scoped — see Invariants |
 | `app/static/dashboard.html` | Unauthenticated monitoring page |
 | `scripts/session-cli` | Stateful Python stdlib CLI & interactive REPL for `/v1/sessions` |
@@ -35,7 +35,7 @@ untrusted.**
 ## Running it
 
 ```bash
-API_KEY=dev .venv/bin/pytest -q            # 110 tests. API_KEY is REQUIRED: without it collection fails
+API_KEY=dev .venv/bin/pytest -q            # 123 tests. API_KEY is REQUIRED: without it collection fails
 API_KEY=dev ./run.sh                       # local uvicorn
 systemctl --user restart agent-api.service # the deployed unit (reads ~/.config/agent-api/env)
 ```

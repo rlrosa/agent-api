@@ -663,8 +663,63 @@ async def stats_agy_quota_endpoint(
 # ==============================================================================
 
 from app.models import CreateSessionRequest, SessionMessageRequest
-from app.sessions import session_manager
+from app.sessions import TurnEventSink, session_manager
 from app.db import get_session, list_sessions, list_session_turns, update_session_state
+from fastapi.responses import StreamingResponse
+
+_sse_logger = logging.getLogger("agent-api.sessions.sse")
+
+# Comment frames keep idle proxies (Cloudflare tunnel, nginx) from cutting a quiet stream.
+SSE_KEEPALIVE_SECONDS = 15.0
+
+# Streamed turns outlive their response once a client hangs up; the event loop keeps only weak
+# references to tasks, so hold them here until they finish.
+_streamed_turn_tasks: "set[asyncio.Task[Any]]" = set()
+
+
+def _sse_frame(event: str, data: Any) -> str:
+    # json.dumps escapes newlines, so every payload is exactly one `data:` line.
+    return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+
+
+async def _stream_turn_events(
+    turn_task: "asyncio.Task[Dict[str, Any]]",
+    sink: TurnEventSink,
+    session_id: str,
+    turn_row: Dict[str, Any],
+):
+    """SSE body for ?stream=true. Closing it (client disconnect) only detaches the reader:
+    `turn_task` is not owned by this generator, so the turn completes and persists as usual."""
+    try:
+        yield _sse_frame(
+            "turn",
+            {"session_id": session_id, "turn_id": turn_row["id"], "turn_index": turn_row["turn_index"]},
+        )
+        while True:
+            try:
+                item = await asyncio.wait_for(sink.queue.get(), timeout=SSE_KEEPALIVE_SECONDS)
+            except asyncio.TimeoutError:
+                yield ": keepalive\n\n"
+                continue
+            if TurnEventSink.is_done(item):
+                break
+            payload = dict(item)
+            event_name = payload.pop("type")
+            yield _sse_frame(event_name, payload)
+
+        if turn_task.cancelled():
+            yield _sse_frame("error", {"status_code": 500, "detail": "Turn cancelled"})
+            return
+        exc = turn_task.exception()
+        if exc is None:
+            yield _sse_frame("result", _enrich_session_expiry(turn_task.result()))
+        elif isinstance(exc, HTTPException):
+            yield _sse_frame("error", {"status_code": exc.status_code, "detail": exc.detail})
+        else:
+            _sse_logger.error(f"Session {session_id} streamed turn failed: {exc!r}")
+            yield _sse_frame("error", {"status_code": 500, "detail": "Internal Server Error"})
+    finally:
+        sink.close()
 
 
 def _enrich_session_expiry(sess: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -1108,6 +1163,7 @@ async def create_session_endpoint(
 async def session_message_endpoint(
     session_id: str,
     request: Request,
+    stream: bool = Query(default=False),
     auth: AuthContext = Depends(require_scope("jobs")),
 ):
     settings = get_settings()
@@ -1202,6 +1258,7 @@ async def session_message_endpoint(
         db_path=settings.db_path,
     )
 
+    sink = TurnEventSink() if stream else None
     turn_task = asyncio.create_task(
         session_manager.execute_turn(
             session_id=session_id,
@@ -1212,8 +1269,21 @@ async def session_message_endpoint(
             allowlist=allowlist,
             db_path=settings.db_path,
             _admitted=(admitted_live, turn_row),
+            on_event=sink.emit if sink is not None else None,
         )
     )
+
+    if sink is not None:
+        # `wait` does not apply: the stream lasts for the turn, bounded by turn_timeout.
+        _streamed_turn_tasks.add(turn_task)
+        turn_task.add_done_callback(_streamed_turn_tasks.discard)
+        turn_task.add_done_callback(sink.finish)
+        turn_task.add_done_callback(_suppress_bg_task_exc)
+        return StreamingResponse(
+            _stream_turn_events(turn_task, sink, session_id, turn_row),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     if eff_wait == 0:
         turn_task.add_done_callback(_suppress_bg_task_exc)

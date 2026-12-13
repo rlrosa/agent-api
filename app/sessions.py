@@ -7,7 +7,7 @@ import shutil
 import signal
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from fastapi import HTTPException, status
 import httpx
@@ -100,6 +100,154 @@ def compute_cost(
     return None
 
 
+# ------------------------------------------------------------------------------
+# Turn progress events (SSE, POST /v1/sessions/{id}/messages?stream=true)
+#
+# The drivers translate each CLI's own NDJSON vocabulary into one small,
+# agent-neutral set of progress events. They are DATA for the caller only:
+# nothing in the turn lifecycle reads them back (Security Invariant #8). The
+# final `result` / `error` event is built from the persisted turn, never from
+# these deltas.
+# ------------------------------------------------------------------------------
+
+TurnEventCallback = Callable[[Dict[str, Any]], None]
+
+_AGY_TOOL_STATES = {"ACTIVE": "started", "DONE": "done", "ERROR": "error"}
+
+
+def _emit_turn_event(on_event: Optional[TurnEventCallback], evt: Dict[str, Any]) -> None:
+    """Hand a progress event to the subscriber. A failing subscriber never affects the turn."""
+    if on_event is None:
+        return
+    try:
+        on_event(evt)
+    except Exception:
+        logger.warning("Turn progress subscriber raised; event dropped", exc_info=True)
+
+
+def agy_progress_events(evt: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Map one agy `step_update` line to normalized progress events (possibly none)."""
+    su = evt.get("step_update")
+    if not isinstance(su, dict):
+        return []
+    step_type = su.get("step_type")
+    if step_type == "agent_response":
+        delta = su.get("text_delta")
+        if isinstance(delta, str) and delta:
+            return [{"type": "text_delta", "text": delta}]
+        return []
+    if step_type == "tool":
+        state = _AGY_TOOL_STATES.get(su.get("state"))
+        if state is None:
+            return []
+        out: Dict[str, Any] = {"type": "step", "kind": "tool", "state": state}
+        if isinstance(su.get("step_index"), int):
+            out["id"] = str(su["step_index"])
+        if isinstance(su.get("tool_name"), str):
+            out["name"] = su["tool_name"]
+        return [out]
+    return []
+
+
+def claude_progress_events(evt: Dict[str, Any], tool_names: Dict[str, str]) -> List[Dict[str, Any]]:
+    """Map one claude stream-json line to normalized progress events (possibly none).
+
+    Only top-level activity is forwarded (`parent_tool_use_id` null): sub-agent
+    chatter is not part of the answer. `tool_names` remembers tool_use ids so a
+    tool_result can be labelled with the tool that produced it.
+    """
+    if evt.get("parent_tool_use_id") is not None:
+        return []
+    evt_type = evt.get("type")
+    if evt_type == "stream_event":
+        inner = evt.get("event")
+        if not isinstance(inner, dict):
+            return []
+        inner_type = inner.get("type")
+        if inner_type == "content_block_delta":
+            delta = inner.get("delta")
+            if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                text = delta.get("text")
+                if isinstance(text, str) and text:
+                    return [{"type": "text_delta", "text": text}]
+        elif inner_type == "content_block_start":
+            block = inner.get("content_block")
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                out: Dict[str, Any] = {"type": "step", "kind": "tool", "state": "started"}
+                tool_id = block.get("id")
+                name = block.get("name")
+                if isinstance(tool_id, str):
+                    out["id"] = tool_id
+                    if isinstance(name, str):
+                        tool_names[tool_id] = name
+                if isinstance(name, str):
+                    out["name"] = name
+                return [out]
+        return []
+    if evt_type == "user":
+        msg = evt.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            return []
+        out_list: List[Dict[str, Any]] = []
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            out = {"type": "step", "kind": "tool", "state": "error" if block.get("is_error") else "done"}
+            tool_id = block.get("tool_use_id")
+            if isinstance(tool_id, str):
+                out["id"] = tool_id
+                if tool_id in tool_names:
+                    out["name"] = tool_names.pop(tool_id)
+            out_list.append(out)
+        return out_list
+    return []
+
+
+_SINK_DONE = object()
+
+
+class TurnEventSink:
+    """Bounded hand-off of one turn's progress events to one SSE reader.
+
+    The turn never waits on the reader: `emit` is non-blocking, events past
+    `max_pending` are counted and dropped (the final result still carries the
+    full text), and once the reader is gone (`close`) emits are no-ops, so a
+    client disconnect cannot stall or kill the turn.
+    """
+
+    MAX_PENDING = 2000
+
+    def __init__(self, max_pending: int = MAX_PENDING):
+        self.queue: "asyncio.Queue[Any]" = asyncio.Queue()
+        self.max_pending = max_pending
+        self.closed = False
+        self.dropped = 0
+
+    def emit(self, evt: Dict[str, Any]) -> None:
+        if self.closed:
+            return
+        if self.queue.qsize() >= self.max_pending:
+            self.dropped += 1
+            return
+        self.queue.put_nowait(evt)
+
+    def finish(self, _task: Any = None) -> None:
+        """Done-callback for the turn task: always enqueued, past the bound."""
+        if self.closed:
+            return
+        if self.dropped:
+            self.queue.put_nowait({"type": "gap", "dropped": self.dropped})
+        self.queue.put_nowait(_SINK_DONE)
+
+    def close(self) -> None:
+        self.closed = True
+
+    @staticmethod
+    def is_done(item: Any) -> bool:
+        return item is _SINK_DONE
+
+
 class AgyStreamDriver:
     """NDJSON protocol driver for agy stream-json mode."""
 
@@ -113,6 +261,7 @@ class AgyStreamDriver:
         model: str,
         settings: Settings,
         prev_cum_usage: Dict[str, int],
+        on_event: Optional[TurnEventCallback] = None,
     ) -> Dict[str, Any]:
         conv_id = None
         while True:
@@ -134,6 +283,10 @@ class AgyStreamDriver:
             event_type = evt.get("event")
             if event_type == "init":
                 conv_id = evt.get("conversation_id")
+            elif event_type == "step_update":
+                if on_event is not None:
+                    for progress in agy_progress_events(evt):
+                        _emit_turn_event(on_event, progress)
             elif event_type == "result":
                 raw_res = evt.get("result")
                 if raw_res is not None and not isinstance(raw_res, dict):
@@ -232,8 +385,10 @@ class ClaudeStreamDriver:
         settings: Settings,
         prev_cum_usage: Dict[str, int],
         prev_cum_cost: Optional[float],
+        on_event: Optional[TurnEventCallback] = None,
     ) -> Dict[str, Any]:
         session_id = None
+        tool_names: Dict[str, str] = {}
         while True:
             line_bytes = await stdout_reader.readline()
             if not line_bytes:
@@ -253,6 +408,10 @@ class ClaudeStreamDriver:
             evt_type = evt.get("type")
             if evt_type == "system":
                 session_id = evt.get("session_id")
+            elif evt_type in ("stream_event", "user"):
+                if on_event is not None:
+                    for progress in claude_progress_events(evt, tool_names):
+                        _emit_turn_event(on_event, progress)
             elif evt_type == "result":
                 session_id = evt.get("session_id") or session_id
                 response = evt.get("result", "")
@@ -946,6 +1105,7 @@ class SessionManager:
         allowlist: Optional[List[str]] = None,
         db_path: Optional[str] = None,
         _admitted: Optional[Tuple[LiveSession, Dict[str, Any]]] = None,
+        on_event: Optional[TurnEventCallback] = None,
     ) -> Dict[str, Any]:
         settings = get_settings()
 
@@ -1003,6 +1163,7 @@ class SessionManager:
                     live.status = "busy"
                     live.last_active_at = now_start
                     live.stderr_buffer.clear()
+                    _emit_turn_event(on_event, {"type": "status", "state": "running"})
                     try:
                         update_session_state(session_id, status="busy", last_active_at=now_start, db_path=db_path)
                     except Exception as busy_err:
@@ -1294,6 +1455,7 @@ class SessionManager:
                                     settings=settings,
                                     prev_cum_usage=live.cumulative_usage,
                                     prev_cum_cost=live.cumulative_cost,
+                                    on_event=on_event,
                                 ),
                                 timeout=rem_timeout,
                             )
@@ -1304,6 +1466,7 @@ class SessionManager:
                                     model=live.model or "",
                                     settings=settings,
                                     prev_cum_usage=live.cumulative_usage,
+                                    on_event=on_event,
                                 ),
                                 timeout=rem_timeout,
                             )

@@ -376,7 +376,12 @@ def build_claude_session_argv(
     workspace_path: Optional[str] = None,
 ) -> List[str]:
     # Note: claude 2.1+ requires both -p (--print) and --verbose when using --output-format stream-json.
-    cmd = ["claude", "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"]
+    # --include-partial-messages adds `stream_event` text deltas, which feed ?stream=true progress (SSE);
+    # the non-stream path ignores them and still reads only the final `result` line.
+    cmd = [
+        "claude", "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
+        "--include-partial-messages",
+    ]
 
     eff_model = resolve_effective_session_model("claude", model=model, effort=effort)
     if eff_model:

@@ -136,10 +136,30 @@ def main():
             else:
                 resp_text = f"ATTACHMENT_NOT_FOUND: {att_name}"
 
+        # Progress events, in each CLI's own wire format (consumed only by ?stream=true).
+        # TOOL_STEP adds one tool call; SLOW_STREAM:<seconds> pauses between the two text deltas.
+        half = len(resp_text) // 2
+        chunks = [resp_text[:half], resp_text[half:]]
+        slow_s = 0.0
+        if "SLOW_STREAM:" in prompt:
+            slow_s = float(prompt.split("SLOW_STREAM:", 1)[1].split(":", 1)[0])
+
         if args.mode == "agy":
             if turn == 1:
                 sys.stdout.write(json.dumps({"event": "init", "conversation_id": conv_id}) + "\n")
             sys.stdout.write(json.dumps({"event": "step_update", "step": turn}) + "\n")
+            if "TOOL_STEP" in prompt:
+                for state in ("ACTIVE", "DONE"):
+                    tool_evt = {"conversation_id": conv_id, "step_index": 2, "state": state,
+                                "step_type": "tool", "tool_name": "view_file"}
+                    sys.stdout.write(json.dumps({"event": "step_update", "step_update": tool_evt}) + "\n")
+            for i, chunk in enumerate(chunks):
+                delta_evt = {"conversation_id": conv_id, "step_index": 3, "state": "ACTIVE" if i == 0 else "DONE",
+                             "step_type": "agent_response", "text_delta": chunk}
+                sys.stdout.write(json.dumps({"event": "step_update", "step_update": delta_evt}) + "\n")
+                sys.stdout.flush()
+                if i == 0 and slow_s:
+                    time.sleep(slow_s)
             result_payload = {
                 "conversation_id": conv_id,
                 "status": "SUCCESS",
@@ -158,6 +178,22 @@ def main():
         else:
             if turn == 1:
                 sys.stdout.write(json.dumps({"type": "system", "session_id": conv_id}) + "\n")
+            if "TOOL_STEP" in prompt:
+                tool_id = f"toolu_mock_{turn}"
+                start = {"type": "content_block_start", "index": 0,
+                         "content_block": {"type": "tool_use", "id": tool_id, "name": "Read", "input": {}}}
+                sys.stdout.write(json.dumps({"type": "stream_event", "event": start, "parent_tool_use_id": None}) + "\n")
+                tool_res = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": "x"}]}
+                sys.stdout.write(json.dumps({"type": "user", "message": tool_res, "parent_tool_use_id": None}) + "\n")
+            # A sub-agent delta: must never be forwarded as part of the answer.
+            sub = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "SUBAGENT"}}
+            sys.stdout.write(json.dumps({"type": "stream_event", "event": sub, "parent_tool_use_id": "toolu_x"}) + "\n")
+            for i, chunk in enumerate(chunks):
+                delta = {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": chunk}}
+                sys.stdout.write(json.dumps({"type": "stream_event", "event": delta, "parent_tool_use_id": None}) + "\n")
+                sys.stdout.flush()
+                if i == 0 and slow_s:
+                    time.sleep(slow_s)
             result_evt = {
                 "type": "result",
                 "subtype": "success",
