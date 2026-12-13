@@ -207,8 +207,9 @@ def _stream_turn(state: Dict[str, Any], session_id: str, payload: Dict[str, Any]
                 if shown and not shown.endswith("\n"):
                     sys.stdout.write("\n")
                 info("[final answer]")
-                sys.stdout.write(final)
-            sys.stdout.write("\n")
+                sys.stdout.write(final + "\n")
+            elif not shown.endswith("\n"):
+                sys.stdout.write("\n")
             sys.stdout.flush()
             info(format_turn_footer(data, time.time() - t0))
             return 200, data
@@ -226,6 +227,15 @@ def _send_streamed(
     payload: Dict[str, Any] = {"prompt": prompt}
     if attachments:
         payload["attachments"] = attachments
+    cached = state.get("session_id")
+    if cached:
+        # Same recovery as the plain path: a session this server does not know is dropped,
+        # not retried forever. ensure_warm_idle_session keeps the id on errors by design.
+        code, data = api_request(state["url"], state["api_key"], "GET", f"/v1/sessions/{cached}", timeout=10.0)
+        if code == 404:
+            warn(f"[notice] Previous session {cached[:8]} unavailable ({data.get('detail', code)}); starting fresh session...")
+            state["session_id"] = None
+            save_state(state_path, state)
     for attempt in range(2):
         session_id = ensure_warm_idle_session(state, state_path)
         if not session_id:
