@@ -2941,3 +2941,32 @@ def test_partial_attachment_write_and_db_outage_reconciliation(http_client, monk
     win_doc = http_client.get(f"/v1/sessions/{sid_win}?include_turns=true", headers={"X-API-Key": "key-alice"}).json()
     assert win_doc["status"] == "closed"  # Winning 'closed' status was NOT overwritten by 'failed'
     assert win_doc["turns"][0]["status"] == "failed"  # Pending turn still reached terminal 'failed'
+
+
+@pytest.mark.asyncio
+async def test_session_db_insert_failure_cleans_sandbox_before_workspace(tmp_path, monkeypatch):
+    import sys
+    import app.sessions as sessions_mod
+
+    monkeypatch.setenv("SESSION_WORK_ROOT", str(tmp_path / "sessions"))
+    monkeypatch.setenv("BWRAP_ENABLED", "0")
+    manager = sessions_mod.SessionManager()
+    session_ids = []
+    cleaned_ids = []
+
+    def fail_insert(*, session_id, **kwargs):
+        session_ids.append(session_id)
+        raise RuntimeError("simulated DB insert failure")
+
+    async def cleanup(session_id):
+        assert manager._unreaped_procs[session_id].returncode is not None
+        assert (tmp_path / "sessions" / session_id).is_dir()
+        cleaned_ids.append(session_id)
+
+    monkeypatch.setattr(sessions_mod, "create_session_row", fail_insert)
+    monkeypatch.setattr(sessions_mod, "cleanup_sandbox_job", cleanup)
+    with pytest.raises(RuntimeError, match="simulated DB insert failure"):
+        await manager.create_session("agy", custom_argv=[sys.executable, "-c", "pass"])
+
+    assert cleaned_ids == session_ids
+    assert not list((tmp_path / "sessions").iterdir())
