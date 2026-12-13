@@ -35,7 +35,7 @@ untrusted.**
 ## Running it
 
 ```bash
-API_KEY=dev .venv/bin/pytest -q            # 123 tests. API_KEY is REQUIRED: without it collection fails
+API_KEY=dev .venv/bin/pytest -q            # 127 tests. API_KEY is REQUIRED: without it collection fails
 API_KEY=dev ./run.sh                       # local uvicorn
 systemctl --user restart agent-api.service # the deployed unit (reads ~/.config/agent-api/env)
 ```

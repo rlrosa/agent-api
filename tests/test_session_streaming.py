@@ -11,6 +11,7 @@ from app.main import app
 from app.security import rate_limiter
 from app.sessions import (
     TurnEventSink,
+    _forward_progress,
     agy_progress_events,
     claude_progress_events,
 )
@@ -96,6 +97,32 @@ def test_agy_step_updates_map_to_text_deltas_and_tool_steps():
     assert agy_progress_events({"event": "step_update", "step": 1}) == []
 
 
+def test_agy_progress_mapping_ignores_unhashable_or_odd_fields():
+    def su(**kw):
+        return {"event": "step_update", "step_update": kw}
+
+    assert agy_progress_events(su(step_type="tool", state=["x"])) == []
+    assert agy_progress_events(su(step_type="tool", state={"a": 1})) == []
+    assert agy_progress_events(su(step_type=["x"], state="DONE")) == []
+
+
+def test_a_mapper_that_raises_is_skipped_with_one_log_line(caplog):
+    got = []
+
+    def broken_mapper(_evt):
+        raise TypeError("cannot use 'list' as a dict key")
+
+    with caplog.at_level("WARNING", logger="agent-api.sessions"):
+        _forward_progress(got.append, broken_mapper, {"event": "step_update"})
+        _forward_progress(got.append, lambda _e: [{"type": "text_delta", "text": "ok"}], {})
+    assert got == [{"type": "text_delta", "text": "ok"}]
+    warnings = [r for r in caplog.records if "Unreadable progress event skipped" in r.getMessage()]
+    assert len(warnings) == 1 and warnings[0].exc_info is None
+
+    # No subscriber (the plain path): the mapper is never called.
+    _forward_progress(None, broken_mapper, {})
+
+
 def test_claude_stream_events_map_to_text_deltas_and_tool_steps():
     names = {}
 
@@ -174,6 +201,17 @@ def test_streamed_turn_forwards_progress_then_the_same_envelope_as_the_plain_res
     assert plain.headers["content-type"].startswith("application/json")
     assert set(plain.json()) == set(result)
     assert plain.json()["latest_turn"]["response"] == "Echo [turn 2]: Plain"
+
+
+@pytest.mark.parametrize("agent", AGENTS)
+def test_malformed_progress_lines_never_fail_a_streamed_turn(http_client, agent):
+    sid = _spawn(http_client, agent)
+    events = [e for e in _stream(http_client, sid, "MALFORMED_PROGRESS here") if e[0] != "#"]
+    assert events[-1][0] == "result", events[-1]
+    assert events[-1][1]["latest_turn"]["response"] == "Echo [turn 1]: MALFORMED_PROGRESS here"
+    # Malformed fields are dropped, never passed through (claude still reports that a tool ran).
+    for step in (d for n, d in events if n == "step"):
+        assert isinstance(step.get("id", ""), str) and isinstance(step.get("name", ""), str)
 
 
 @pytest.mark.parametrize("agent", AGENTS)

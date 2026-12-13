@@ -148,6 +148,9 @@ def main():
             if turn == 1:
                 sys.stdout.write(json.dumps({"event": "init", "conversation_id": conv_id}) + "\n")
             sys.stdout.write(json.dumps({"event": "step_update", "step": turn}) + "\n")
+            if "MALFORMED_PROGRESS" in prompt:
+                for bad in ({"step_type": "tool", "state": ["x"]}, {"step_type": ["x"]}, {"step_type": "tool", "state": {"a": 1}}):
+                    sys.stdout.write(json.dumps({"event": "step_update", "step_update": bad}) + "\n")
             if "TOOL_STEP" in prompt:
                 for state in ("ACTIVE", "DONE"):
                     tool_evt = {"conversation_id": conv_id, "step_index": 2, "state": state,
@@ -185,6 +188,14 @@ def main():
                 sys.stdout.write(json.dumps({"type": "stream_event", "event": start, "parent_tool_use_id": None}) + "\n")
                 tool_res = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": "x"}]}
                 sys.stdout.write(json.dumps({"type": "user", "message": tool_res, "parent_tool_use_id": None}) + "\n")
+            if "MALFORMED_PROGRESS" in prompt:
+                for bad in (
+                    {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "id": ["x"], "name": {"a": 1}}}},
+                    {"type": "stream_event", "event": {"type": ["x"]}},
+                    {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": {"a": 1}}]}},
+                    {"type": "stream_event", "event": "not-a-dict"},
+                ):
+                    sys.stdout.write(json.dumps(bad) + "\n")
             # A sub-agent delta: must never be forwarded as part of the answer.
             sub = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "SUBAGENT"}}
             sys.stdout.write(json.dumps({"type": "stream_event", "event": sub, "parent_tool_use_id": "toolu_x"}) + "\n")
