@@ -125,6 +125,21 @@ def _emit_turn_event(on_event: Optional[TurnEventCallback], evt: Dict[str, Any])
         logger.warning("Turn progress subscriber raised; event dropped", exc_info=True)
 
 
+def _forward_progress(on_event: Optional[TurnEventCallback], mapper: Callable[..., List[Dict[str, Any]]], *args: Any) -> None:
+    """Map one CLI line to progress events and hand them on. Progress is best-effort: a line
+    the mapper cannot read is skipped, never raised into the driver loop (which would fail the
+    turn on the stream path only, while the plain path ignores the same line)."""
+    if on_event is None:
+        return
+    try:
+        events = mapper(*args)
+    except Exception:
+        logger.warning("Unreadable progress event skipped", exc_info=True)
+        return
+    for progress in events:
+        _emit_turn_event(on_event, progress)
+
+
 def agy_progress_events(evt: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Map one agy `step_update` line to normalized progress events (possibly none)."""
     su = evt.get("step_update")
@@ -137,7 +152,8 @@ def agy_progress_events(evt: Dict[str, Any]) -> List[Dict[str, Any]]:
             return [{"type": "text_delta", "text": delta}]
         return []
     if step_type == "tool":
-        state = _AGY_TOOL_STATES.get(su.get("state"))
+        raw_state = su.get("state")
+        state = _AGY_TOOL_STATES.get(raw_state) if isinstance(raw_state, str) else None
         if state is None:
             return []
         out: Dict[str, Any] = {"type": "step", "kind": "tool", "state": state}
@@ -284,9 +300,7 @@ class AgyStreamDriver:
             if event_type == "init":
                 conv_id = evt.get("conversation_id")
             elif event_type == "step_update":
-                if on_event is not None:
-                    for progress in agy_progress_events(evt):
-                        _emit_turn_event(on_event, progress)
+                _forward_progress(on_event, agy_progress_events, evt)
             elif event_type == "result":
                 raw_res = evt.get("result")
                 if raw_res is not None and not isinstance(raw_res, dict):
@@ -409,9 +423,7 @@ class ClaudeStreamDriver:
             if evt_type == "system":
                 session_id = evt.get("session_id")
             elif evt_type in ("stream_event", "user"):
-                if on_event is not None:
-                    for progress in claude_progress_events(evt, tool_names):
-                        _emit_turn_event(on_event, progress)
+                _forward_progress(on_event, claude_progress_events, evt, tool_names)
             elif evt_type == "result":
                 session_id = evt.get("session_id") or session_id
                 response = evt.get("result", "")
