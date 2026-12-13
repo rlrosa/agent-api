@@ -198,7 +198,8 @@ def test_fuzzy_model_cheapest_wins_tiebreak():
     assert resolve_model("agy", "claude") == "claude-sonnet-5-5"  # not claude-opus-5-5
     assert resolve_model("agy", "hydrogen") == "gemini-4-hydrogen"
     assert resolve_model("claude", "sonnet") == "claude-sonnet-5"
-    assert resolve_model("claude", "haiku") == "claude-haiku-4-5"
+    assert resolve_model("claude", "haiku") == "claude-haiku-4-5"  # cheapest haiku wins the fuzzy tie
+    assert resolve_model("claude", "claude-haiku-5-5") == "claude-haiku-5-5"  # exact name is never downgraded
     assert resolve_model("claude", "opus-5") == "claude-opus-5"
     assert resolve_model("agy", "gemini-4-hydrogn") == "gemini-4-hydrogen"
 
@@ -853,7 +854,8 @@ def test_next_fallback_model_stays_in_provider_and_tier():
     assert next_fallback_model("agy", "gpt-oss-120b") is None
     assert next_fallback_model("agy", "gemini-9-unknown-low") is None
     # Generic: driven by each agent's spec.models, not hardcoded to agy
-    assert next_fallback_model("claude", "claude-haiku-4-5") == "claude-sonnet-5"
+    assert next_fallback_model("claude", "claude-haiku-4-5") == "claude-haiku-5-5"
+    assert next_fallback_model("claude", "claude-haiku-5-5") == "claude-sonnet-5"
     assert next_fallback_model("claude", "claude-sonnet-5") == "claude-opus-4-8"
     assert next_fallback_model("claude", "claude-opus-4-8") == "claude-opus-5"
     assert next_fallback_model("claude", "claude-opus-5") == "claude-opus-4-8"  # top of list: nearest before
