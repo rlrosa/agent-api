@@ -130,7 +130,7 @@ flowchart TD
 
     subgraph Drivers ["Protocol Drivers"]
         Stdout --> AgyDriver["AgyStreamDriver (event: init / step_update / result)"]
-        Stdout --> ClaudeDriver["ClaudeStreamDriver (type: system / assistant / result)"]
+        Stdout --> ClaudeDriver["ClaudeStreamDriver (type: system / stream_event / user / result)"]
         AgyDriver --> UsageMath["Cumulative Usage Subtraction (in, out, cached)"]
         ClaudeDriver --> CostMath["Upstream total_cost_usd Delta"]
     end
@@ -288,6 +288,68 @@ Sends a follow-up turn to an active session. Reuses existing context and attachm
 }
 ```
 
+### 2a. Streamed Follow-Up (`POST /v1/sessions/{id}/messages?stream=true`)
+The same request (JSON or multipart), with `?stream=true`. The answer is a `text/event-stream` (SSE)
+that reports progress while the turn runs and ends with the same envelope as the `200` above.
+
+- **Before the turn is admitted** the answer is a plain HTTP error, not a stream: `404` unknown
+  session, `409` closed/expired/failed, `429` queue full, `400`/`422` bad body.
+- **`wait` does not apply.** The stream stays open for the whole turn, bounded by `turn_timeout`.
+- **The non-stream path is unchanged.**
+
+**Events** (one JSON object per `data:` line):
+
+| `event:` | `data` | When |
+| --- | --- | --- |
+| `turn` | `{"session_id", "turn_id", "turn_index"}` | First, as soon as the turn is admitted. |
+| `status` | `{"state": "running"}` | The turn got the session lock (after any queued turns ahead of it). |
+| `text_delta` | `{"text": "..."}` | A piece of the agent's answer. Concatenate them to show partial text. |
+| `step` | `{"kind": "tool", "state": "started" \| "done" \| "error", "id"?, "name"?}` | A tool call starts or ends. `id` pairs the two; `name` is the tool's name. |
+| `gap` | `{"dropped": N}` | The reader fell more than 2000 events behind and N progress events were dropped. The final event still has the full answer. |
+| `result` | the `200` envelope (session + `latest_turn`) | Last event of a successful turn. |
+| `error` | `{"status_code", "detail"}` | Last event of a failed turn. `status_code` is what the non-stream path would have answered (`500`, `503` auth, `504` timeout, `409` closed meanwhile). |
+
+A `: keepalive` comment line is sent every 15 s of silence so proxies (Cloudflare tunnel) keep the
+connection open. Ignore it.
+
+```text
+event: turn
+data: {"session_id":"f0e13154-…","turn_id":"ba0fe796-…","turn_index":1}
+
+event: status
+data: {"state":"running"}
+
+event: text_delta
+data: {"text":"Lakes are tranquil bodie"}
+
+event: text_delta
+data: {"text":"s of inland water…"}
+
+event: result
+data: {"id":"f0e13154-…","status":"idle","turn_count":2,"latest_turn":{"response":"Lakes are tranquil bodies of inland water…", …}}
+```
+
+**Rules for clients**
+
+- **`result` is the answer; deltas are a preview.** With `claude`, text written before a tool call
+  is streamed but is not part of the final `response`. Replace the preview with
+  `latest_turn.response` when `result` arrives.
+- **Progress events are data, never control signals.** The server never reads them back
+  (Security Invariant #8), and clients should not branch on their text either.
+- **Disconnects do not cancel the turn.** If the client goes away, the turn keeps running and is
+  persisted as usual. Read it back with `GET /v1/sessions/{id}?include_turns=true`: the `turn_id`
+  from the first event identifies it. The session stays `busy` until it finishes.
+
+Where the events come from:
+
+| Agent | Text deltas | Tool steps |
+| --- | --- | --- |
+| `agy` | `step_update` with `step_type: agent_response` and `text_delta` | `step_update` with `step_type: tool` (`ACTIVE` → `started`, `DONE` → `done`, `ERROR` → `error`) |
+| `claude` | `stream_event` `content_block_delta` / `text_delta` (needs `--include-partial-messages`, always passed for sessions) | `stream_event` `content_block_start` / `tool_use` → `started`; `user` `tool_result` → `done` / `error` |
+
+Only top-level `claude` activity is forwarded (`parent_tool_use_id` null): sub-agent output is
+not part of the answer.
+
 ### 3. Inspect Session (`GET /v1/sessions/{id}`)
 Retrieves session details and optionally full turn history.
 
@@ -348,6 +410,9 @@ Each invocation automatically reuses the cached `session_id` (and transparently 
 
 # Attach a local file on any turn:
 ./scripts/session-cli -f ./invoice.pdf "What is the total?"
+
+# Print the answer as it is generated (SSE; tool steps go to stderr):
+./scripts/session-cli --stream "Summarize the invoice"
 
 # Inspect or close:
 ./scripts/session-cli --status

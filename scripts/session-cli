@@ -10,6 +10,7 @@ in ~/.cache/agent-api/session-cli.json (mode 0600) so you can either:
        ./scripts/session-cli -f ./receipt.jpg "What is the total?"
        ./scripts/session-cli --status
        ./scripts/session-cli --close
+       ./scripts/session-cli --stream "Explain X"   # print the answer as it is generated (SSE)
   2. Run with no prompt argument for an interactive telnet/nc-style REPL:
        ./scripts/session-cli
 """
@@ -36,6 +37,7 @@ DEFAULT_STATE: Dict[str, Any] = {
     "effort": "low",
     "idle_timeout": 900,
     "wait": 90,
+    "stream": False,
 }
 
 IS_TTY_ERR = sys.stderr.isatty()
@@ -130,6 +132,118 @@ def api_request(
         raise RuntimeError(f"Cannot reach {url}: {url_err.reason}") from url_err
 
 
+def api_stream_turn(
+    base_url: str,
+    api_key: str,
+    session_id: str,
+    payload: Dict[str, Any],
+    read_timeout: float = 60.0,
+):
+    """POST /messages?stream=true. Yields (event, data) pairs; a non-200 answer yields one
+    ("http_error", {"status_code": N, ...}) pair. Server keepalives arrive every 15s, so
+    read_timeout only trips on a dead connection."""
+    url = base_url.rstrip("/") + f"/v1/sessions/{urllib.parse.quote(session_id)}/messages?stream=true"
+    headers = {"Accept": "text/event-stream", "Content-Type": "application/json"}
+    if api_key:
+        headers["X-API-Key"] = api_key
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    try:
+        resp = urllib.request.urlopen(req, timeout=read_timeout)
+    except urllib.error.HTTPError as http_err:
+        raw = http_err.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw.strip() else {"detail": raw}
+        except Exception:
+            parsed = {"detail": raw or str(http_err)}
+        yield "http_error", {"status_code": http_err.code, **parsed}
+        return
+    except urllib.error.URLError as url_err:
+        raise RuntimeError(f"Cannot reach {url}: {url_err.reason}") from url_err
+
+    with resp:
+        event: Optional[str] = None
+        data_lines: List[str] = []
+        while True:
+            raw_line = resp.readline()
+            if not raw_line:
+                return
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line == "":
+                if event is not None:
+                    yield event, json.loads("\n".join(data_lines))
+                event, data_lines = None, []
+            elif line.startswith(":"):
+                continue
+            elif line.startswith("event: "):
+                event = line[len("event: "):]
+            elif line.startswith("data: "):
+                data_lines.append(line[len("data: "):])
+
+
+def _stream_turn(state: Dict[str, Any], session_id: str, payload: Dict[str, Any], t0: float) -> Tuple[int, Dict[str, Any]]:
+    """Print a streamed turn as it happens. Returns (200, session envelope) or (HTTP status, error body)."""
+    streamed: List[str] = []
+    for event, data in api_stream_turn(state["url"], state["api_key"], session_id, payload):
+        if event == "http_error":
+            return int(data.get("status_code") or 0), data
+        if event == "text_delta":
+            text = data.get("text") or ""
+            streamed.append(text)
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        elif event == "step":
+            if streamed and not streamed[-1].endswith("\n"):
+                sys.stdout.write("\n")
+                streamed.append("\n")
+            info(f"[{data.get('kind', 'step')} {data.get('name') or data.get('id') or ''} {data.get('state')}]")
+        elif event == "gap":
+            warn(f"[stream] {data.get('dropped')} progress events dropped; the final answer follows in full")
+            streamed.append("\0")  # force the final answer to be reprinted
+        elif event == "result":
+            final = ((data.get("latest_turn") or {}).get("response") or "").rstrip("\n")
+            shown = "".join(streamed)
+            if shown.strip() != final.strip():
+                # Deltas can include text from before a tool call that the final answer drops.
+                if shown and not shown.endswith("\n"):
+                    sys.stdout.write("\n")
+                info("[final answer]")
+                sys.stdout.write(final)
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            info(format_turn_footer(data, time.time() - t0))
+            return 200, data
+        elif event == "error":
+            if streamed:
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+            return int(data.get("status_code") or 500), data
+    return 0, {"detail": "Stream ended before a result event"}
+
+
+def _send_streamed(
+    state: Dict[str, Any], state_path: str, prompt: str, attachments: List[Dict[str, str]]
+) -> Optional[Dict[str, Any]]:
+    payload: Dict[str, Any] = {"prompt": prompt}
+    if attachments:
+        payload["attachments"] = attachments
+    for attempt in range(2):
+        session_id = ensure_warm_idle_session(state, state_path)
+        if not session_id:
+            return None
+        t0 = time.time()
+        code, data = _stream_turn(state, session_id, payload, t0)
+        if code == 200:
+            return data
+        if code in (404, 409) and attempt == 0:
+            warn(f"[notice] Previous session {session_id[:8]} unavailable ({data.get('detail', code)}); starting fresh session...")
+            state["session_id"] = None
+            save_state(state_path, state)
+            continue
+        err_print(f"[error HTTP {code}] {data.get('detail') or data}")
+        return None
+    return None
+
+
 def encode_attachments(file_paths: List[str]) -> List[Dict[str, str]]:
     specs: List[Dict[str, str]] = []
     for p in file_paths:
@@ -193,6 +307,9 @@ def send_message_or_spawn(
             return None
         state["session_id"] = None
         save_state(state_path, state)
+
+    if state.get("stream"):
+        return _send_streamed(state, state_path, prompt, attachments)
 
     session_id = state.get("session_id")
     t0 = time.time()
@@ -559,13 +676,17 @@ def main() -> int:
     parser.add_argument("--effort", help="Effort template for new sessions (low, med, high)")
     parser.add_argument("--idle-timeout", type=int, help="Idle timeout in seconds for new sessions (default: 900)")
     parser.add_argument("--wait", type=int, help="Max synchronous HTTP wait per turn in seconds (default: 90)")
+    parser.add_argument(
+        "--stream", action="store_const", const=True, default=None,
+        help="Print the answer as it is generated (SSE; spawns an empty session first when none is cached)",
+    )
     parser.add_argument("-f", "--attach", action="append", default=[], help="Attach local file path (repeatable)")
     parser.add_argument("--new", action="store_true", help="Close any cached session and start a brand-new session")
     parser.add_argument("--status", action="store_true", help="Show server & cached session status")
     parser.add_argument("--history", action="store_true", help="Print full turn history of cached session")
     parser.add_argument("--close", action="store_true", help="Close cached session on server and clear session_id")
     parser.add_argument("--forget", action="store_true", help="Clear only local cached session_id without calling server")
-    parser.add_argument("--save-config", action="store_true", help="Persist --url/--key/--agent/--model/--effort into state file")
+    parser.add_argument("--save-config", action="store_true", help="Persist --url/--key/--agent/--model/--effort/--stream into state file")
 
     args = parser.parse_args()
     state_path = os.path.expanduser(args.state_file)
@@ -580,6 +701,7 @@ def main() -> int:
         (args.effort, "effort"),
         (args.idle_timeout, "idle_timeout"),
         (args.wait, "wait"),
+        (args.stream, "stream"),
     ]:
         if flag_val is not None:
             state[state_key] = flag_val
