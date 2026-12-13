@@ -133,8 +133,9 @@ def _forward_progress(on_event: Optional[TurnEventCallback], mapper: Callable[..
         return
     try:
         events = mapper(*args)
-    except Exception:
-        logger.warning("Unreadable progress event skipped", exc_info=True)
+    except Exception as map_err:
+        # One line, no traceback: a CLI emitting many bad lines must not flood the log.
+        logger.warning(f"Unreadable progress event skipped: {type(map_err).__name__}")
         return
     for progress in events:
         _emit_turn_event(on_event, progress)

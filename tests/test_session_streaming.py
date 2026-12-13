@@ -11,6 +11,7 @@ from app.main import app
 from app.security import rate_limiter
 from app.sessions import (
     TurnEventSink,
+    _forward_progress,
     agy_progress_events,
     claude_progress_events,
 )
@@ -103,6 +104,23 @@ def test_agy_progress_mapping_ignores_unhashable_or_odd_fields():
     assert agy_progress_events(su(step_type="tool", state=["x"])) == []
     assert agy_progress_events(su(step_type="tool", state={"a": 1})) == []
     assert agy_progress_events(su(step_type=["x"], state="DONE")) == []
+
+
+def test_a_mapper_that_raises_is_skipped_with_one_log_line(caplog):
+    got = []
+
+    def broken_mapper(_evt):
+        raise TypeError("cannot use 'list' as a dict key")
+
+    with caplog.at_level("WARNING", logger="agent-api.sessions"):
+        _forward_progress(got.append, broken_mapper, {"event": "step_update"})
+        _forward_progress(got.append, lambda _e: [{"type": "text_delta", "text": "ok"}], {})
+    assert got == [{"type": "text_delta", "text": "ok"}]
+    warnings = [r for r in caplog.records if "Unreadable progress event skipped" in r.getMessage()]
+    assert len(warnings) == 1 and warnings[0].exc_info is None
+
+    # No subscriber (the plain path): the mapper is never called.
+    _forward_progress(None, broken_mapper, {})
 
 
 def test_claude_stream_events_map_to_text_deltas_and_tool_steps():
