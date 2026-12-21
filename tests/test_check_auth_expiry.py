@@ -47,10 +47,9 @@ def _fake_claude(tmp_path, stdout: str, exit_code: int = 0, sleep_s: float = 0) 
         #!{sys.executable}
         import json, os, sys, time
         with open({str(tmp_path / 'call.json')!r}, "w") as fh:
-            json.dump({{"argv": sys.argv[1:], "dbus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
-                       "ssh": os.environ.get("SSH_CONNECTION")}}, fh)
+            json.dump({{"argv": sys.argv[1:], "env": dict(os.environ)}}, fh)
         time.sleep({sleep_s})
-        sys.stdout.write({stdout!r})
+        sys.stdout.buffer.write({stdout!r}.encode("latin-1"))  # latin-1: lets a test send raw bytes
         sys.exit({exit_code})
         """))
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -89,10 +88,23 @@ def test_warning_window_is_configurable():
     assert mod.classify_claude_status(payload, NOW, 120)["status"] == "expiring_soon"
 
 
-def test_expiring_login_says_how_long_is_left_and_what_to_do():
-    r = mod.classify_claude_status(_status(loginExpiresAt=_iso(NOW + dt.timedelta(hours=41, minutes=5))), NOW, 72)
-    assert "1d 17h left" in r["detail"]
-    assert "claude auth login" in r["detail"]
+def test_expiring_alert_text_is_stable_between_runs_and_says_what_to_do():
+    # The host watchdog deduplicates alerts on their text: a "time left" in it would re-send
+    # the alert every 15 minutes for three days.
+    expires = NOW + dt.timedelta(hours=41, minutes=5)
+    payload = _status(loginExpiresAt=_iso(expires))
+    first = mod.classify_claude_status(payload, NOW, 72)
+    later = mod.classify_claude_status(payload, NOW + dt.timedelta(hours=20, minutes=15), 72)
+    assert first["status"] == later["status"] == "expiring_soon"
+    assert first["detail"] == later["detail"]
+    assert expires.strftime("%Y-%m-%dT%H:%M:%SZ") in first["detail"]
+    assert "claude auth login" in first["detail"]
+    assert first["seconds_remaining"] != later["seconds_remaining"]
+
+
+def test_ok_line_still_shows_time_left():
+    r = mod.classify_claude_status(_status(loginExpiresAt=_iso(NOW + dt.timedelta(days=21, hours=16))), NOW, 72)
+    assert r["status"] == "ok" and "21d 16h left" in r["detail"]
 
 
 def test_logged_out_claude_is_an_alert():
@@ -105,6 +117,7 @@ def test_logged_out_claude_is_an_alert():
     _status(loginExpiresAt="next tuesday"),
     _status(loginExpiresAt="2027-01-11T19:11:36"),  # no time zone: refuse to guess
     _status(loginExpiresAt=1767225600),
+    _status(loginExpiresAt="9999-12-31T23:00:00-05:00"),  # overflows when moved to UTC
     ["not", "an", "object"],
 ])
 def test_unreadable_claude_expiry_is_an_alert_not_ok(payload):
@@ -117,37 +130,64 @@ def test_non_oauth_login_without_expiry_is_ok():
     assert r["status"] == "ok" and not r["alert"]
 
 
+def test_unexpected_auth_method_is_not_copied_into_the_output():
+    r = mod.classify_claude_status({"loggedIn": True, "authMethod": "owner@example.com"}, NOW, 72)
+    assert "owner@example.com" not in r["detail"]
+
+
 # --- claude: running the CLI -----------------------------------------------------------------------
 
-def test_claude_cli_runs_without_dbus_and_with_ssh_connection(tmp_path, monkeypatch):
+def test_claude_cli_sees_only_the_environment_jobs_see(tmp_path, monkeypatch):
+    # A token or config dir in the watchdog's own environment makes `claude auth status`
+    # describe a login jobs never use, and hides the expiry of the file login they do use.
     monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"):
+        monkeypatch.setenv(name, "from-the-watchdog-env")
     monkeypatch.delenv("SSH_CONNECTION", raising=False)
     out = json.dumps(_status(loginExpiresAt=_iso(NOW + dt.timedelta(days=20))))
-    r = mod.check_claude(_fake_claude(tmp_path, out), NOW, 72)
+    home = tmp_path / "home"
+    r = mod.check_claude(_fake_claude(tmp_path, out), str(home), NOW, 72)
     assert r["status"] == "ok"
     call = json.loads((tmp_path / "call.json").read_text())
-    assert call == {"argv": ["auth", "status", "--json"], "dbus": None, "ssh": "1"}
+    assert call["argv"] == ["auth", "status", "--json"]
+    env = {k: v for k, v in call["env"].items() if k not in ("PWD", "SHLVL", "_", "LC_CTYPE")}
+    assert env == {"HOME": str(home), "PATH": os.environ["PATH"], "SSH_CONNECTION": "1"}
+
+
+def test_claude_bin_falls_back_to_local_bin_when_not_on_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert mod.resolve_claude_bin(None, str(tmp_path)) == str(tmp_path / ".local" / "bin" / "claude")
+    assert mod.resolve_claude_bin("/opt/claude", str(tmp_path)) == "/opt/claude"
+    found = tmp_path / "empty"
+    found.mkdir()
+    _fake_claude(found, "{}")
+    assert mod.resolve_claude_bin(None, str(tmp_path)) == str(found / "claude")
+
+
+def test_claude_output_that_is_not_utf8_is_an_alert_not_a_crash(tmp_path):
+    r = mod.check_claude(_fake_claude(tmp_path, "\xff\xfe{}"), str(tmp_path), NOW, 72)
+    assert r["status"] == "unknown" and r["alert"]
 
 
 def test_logged_out_cli_with_nonzero_exit_still_reports_expired(tmp_path):
-    r = mod.check_claude(_fake_claude(tmp_path, json.dumps({"loggedIn": False}), exit_code=1), NOW, 72)
+    r = mod.check_claude(_fake_claude(tmp_path, json.dumps({"loggedIn": False}), exit_code=1), str(tmp_path), NOW, 72)
     assert r["status"] == "expired"
 
 
 @pytest.mark.parametrize("stdout, exit_code", [("", 1), ("Error: something broke", 0)])
 def test_claude_cli_without_json_is_an_alert(tmp_path, stdout, exit_code):
-    r = mod.check_claude(_fake_claude(tmp_path, stdout, exit_code=exit_code), NOW, 72)
+    r = mod.check_claude(_fake_claude(tmp_path, stdout, exit_code=exit_code), str(tmp_path), NOW, 72)
     assert r["status"] == "unknown" and r["alert"]
     assert stdout == "" or stdout not in r["detail"]
 
 
 def test_missing_claude_cli_is_an_alert(tmp_path):
-    r = mod.check_claude(str(tmp_path / "no-such-claude"), NOW, 72)
+    r = mod.check_claude(str(tmp_path / "no-such-claude"), str(tmp_path), NOW, 72)
     assert r["status"] == "unknown" and "not found" in r["detail"]
 
 
 def test_hung_claude_cli_times_out_as_an_alert(tmp_path):
-    r = mod.check_claude(_fake_claude(tmp_path, "{}", sleep_s=10), NOW, 72, timeout_s=0.5)
+    r = mod.check_claude(_fake_claude(tmp_path, "{}", sleep_s=10), str(tmp_path), NOW, 72, timeout_s=0.5)
     assert r["status"] == "unknown" and "timed out" in r["detail"]
 
 
@@ -161,6 +201,15 @@ def test_agy_token_file_present_is_ok(tmp_path, name):
     r = mod.check_agy(str(tmp_path))
     assert r["status"] == "ok" and not r["alert"]
     assert "do-not-print" not in json.dumps(r)
+
+
+def test_agy_empty_legacy_file_next_to_a_valid_unified_token_is_ok(tmp_path):
+    token_dir = tmp_path / ".gemini" / "antigravity-cli"
+    token_dir.mkdir(parents=True)
+    (token_dir / "antigravity-oauth-token").write_text("")
+    (token_dir / "antigravity-oauth-token-unified").write_text("token")
+    r = mod.check_agy(str(tmp_path))
+    assert r["status"] == "ok" and "antigravity-oauth-token-unified" in r["detail"]
 
 
 def test_agy_missing_token_file_is_an_alert(tmp_path):
@@ -221,6 +270,15 @@ def test_script_exits_one_and_names_the_expiring_login(tmp_path):
     assert by_agent["agy"]["status"] == "ok"
     for secret in SECRET_FIELDS.values():
         assert secret not in proc.stdout + proc.stderr
+
+
+def test_a_crashing_check_still_reports_an_alert(monkeypatch):
+    def boom(home):
+        raise RuntimeError("bug")
+    monkeypatch.setattr(mod, "check_agy", boom)
+    report = mod.run_checks(["agy"], "claude", "/nonexistent", 72, now=NOW)
+    assert report["status"] == "alert"
+    assert report["agents"][0]["status"] == "unknown" and "crashed" in report["agents"][0]["detail"]
 
 
 def test_script_checks_only_the_agents_asked_for(tmp_path):

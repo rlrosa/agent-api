@@ -51,18 +51,33 @@ operator can log in again by hand before jobs start failing:
 
 It prints one `OK <agent>: ...` or `ALERT <agent>: ...` line per agent (or one JSON object with
 `--json`) and exits `0` when all are OK, `1` when any needs action, `2` on a usage error. It never
-prints a token, e-mail address or org id. It sends no notification itself: the host watchdog runs
-it on its 15-minute timer, as the user that runs `agent-api.service`, and sends the `ALERT` lines
-through its own Telegram path with its usual deduplication:
+prints a token, e-mail address or org id. An `ALERT` line names the expiry time, not the time
+left, so its text does not change between runs until the situation does: a watchdog that
+deduplicates on the text sends each alert once. With `--json`, deduplicate on
+`(agent, status, detail)` of each entry in `agents`, never on the whole object: `checked_at` and
+`seconds_remaining` change every run. It sends no notification itself. The host watchdog
+runs it on its 15-minute timer, as the user that runs `agent-api.service`, and sends the `ALERT`
+lines through its own Telegram path:
 
 ```bash
 /home/ubuntu/agent-api/scripts/check-auth-expiry          # human-readable
 /home/ubuntu/agent-api/scripts/check-auth-expiry --json   # for the watchdog
 ```
 
-When it alerts: run `claude auth login` (claude) or `SSH_CONNECTION=1 agy` (agy) on the host.
-The CLIs run with `DBUS_SESSION_BUS_ADDRESS` removed and `SSH_CONNECTION=1` set, for the
-keyring reason in `AGENTS.md`.
+`claude` is looked up on `PATH`, then in `~/.local/bin/claude` (a systemd user timer usually has
+no `~/.local/bin` on `PATH`); `--claude-bin` overrides both.
+
+What an alert asks for:
+
+- `expired` or `expiring_soon`: run `claude auth login` (claude) or `SSH_CONNECTION=1 agy` (agy)
+  on the host.
+- `unknown`: the check itself could not run (CLI missing, a timeout, unreadable output). Look at
+  the detail text before logging in again.
+
+Only `claude` is run, and only as `claude auth status --json`. It gets the environment jobs get
+(`PATH`, `HOME` and `SSH_CONNECTION=1`, no D-Bus; see `build_scrubbed_env()` and the keyring trap in
+`AGENTS.md`), so a token variable in the watchdog's own environment cannot hide the expiry of the
+login jobs use. The agy check never runs agy: it reads one byte of the token file.
 
 ## Model Fallback Alerting
 

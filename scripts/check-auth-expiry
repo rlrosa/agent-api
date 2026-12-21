@@ -15,7 +15,9 @@ A check that cannot run (CLI missing, timeout, output it cannot parse) is an ALE
 the watchdog must never read "could not check" as "fine".
 
 Output: one line per agent, `OK <agent>: ...` or `ALERT <agent>: ...`; with --json, one
-JSON object instead. Exit code: 0 when every agent is OK, 1 when any agent needs action,
+JSON object instead. An ALERT line stays the same from run to run until the situation
+changes (it names the expiry time, not the time left), so a watchdog that deduplicates on
+the text sends it once. Exit code: 0 when every agent is OK, 1 when any agent needs action,
 2 on a usage error. No secret, e-mail address or org id is ever printed.
 
 This script sends no notification itself (agent-api holds no Telegram code or credentials).
@@ -29,6 +31,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import shutil
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional
@@ -36,8 +39,10 @@ from typing import Any, Dict, List, Optional
 DEFAULT_WARN_HOURS = 72.0
 CLAUDE_STATUS_TIMEOUT_S = 30
 KNOWN_AGENTS = ("claude", "agy")
-# agy 1.3.5 used `antigravity-oauth-token`; later releases write `antigravity-oauth-token-unified`.
-AGY_TOKEN_NAMES = ("antigravity-oauth-token", "antigravity-oauth-token-unified")
+# Newest first. agy 1.3.5 wrote `antigravity-oauth-token`; later releases write `-unified`.
+AGY_TOKEN_NAMES = ("antigravity-oauth-token-unified", "antigravity-oauth-token")
+# authMethod values that may appear in output; anything else is shown as "other".
+KNOWN_AUTH_METHODS = ("claude.ai", "api_key", "oauth_token", "console")
 
 STATUS_OK = "ok"
 STATUS_EXPIRING = "expiring_soon"
@@ -58,13 +63,33 @@ def _result(agent: str, status: str, detail: str, expires_at: Optional[str] = No
     }
 
 
-def _scrubbed_env() -> Dict[str, str]:
-    # Same rule as build_scrubbed_env() in app/runner.py: a CLI spawned outside bwrap with a
-    # D-Bus session may move file-based tokens into the OS keyring and delete them from disk.
-    env = dict(os.environ)
-    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+def _job_env(home: str) -> Dict[str, str]:
+    """The environment jobs get from build_scrubbed_env() in app/runner.py: PATH and HOME only.
+
+    Copying the watchdog's own environment would be wrong: ANTHROPIC_API_KEY,
+    CLAUDE_CODE_OAUTH_TOKEN or CLAUDE_CONFIG_DIR there make `claude auth status` report a
+    login that jobs never use, and hide the expiry of the file login they do use.
+    No D-Bus and SSH_CONNECTION=1: a CLI spawned outside bwrap with a D-Bus session may move
+    file-based tokens into the OS keyring and delete them from disk.
+    """
+    env = {"HOME": home}
+    if "PATH" in os.environ:
+        env["PATH"] = os.environ["PATH"]
     env["SSH_CONNECTION"] = "1"
     return env
+
+
+def resolve_claude_bin(claude_bin: Optional[str], home: str) -> str:
+    """--claude-bin if given, else `claude` on PATH, else ~/.local/bin/claude.
+
+    A systemd user timer usually has no ~/.local/bin on PATH, where the installer puts claude.
+    """
+    if claude_bin:
+        return claude_bin
+    found = shutil.which("claude")
+    if found:
+        return found
+    return os.path.join(home, ".local", "bin", "claude")
 
 
 def _parse_iso(value: str) -> dt.datetime:
@@ -107,12 +132,13 @@ def classify_claude_status(payload: Any, now: dt.datetime, warn_hours: float) ->
             # changed and this check can no longer see it.
             return _result(agent, STATUS_UNKNOWN,
                            "logged in with claude.ai but no loginExpiresAt in auth status; check by hand")
-        return _result(agent, STATUS_OK, f"logged in ({auth_method or 'unknown method'}), no expiry reported")
+        shown = auth_method if auth_method in KNOWN_AUTH_METHODS else "other method"
+        return _result(agent, STATUS_OK, f"logged in ({shown}), no expiry reported")
     if not isinstance(raw_expiry, str):
         return _result(agent, STATUS_UNKNOWN, "loginExpiresAt is not a string")
     try:
         expires = _parse_iso(raw_expiry)
-    except ValueError:
+    except (ValueError, OverflowError):
         return _result(agent, STATUS_UNKNOWN, "loginExpiresAt is not an ISO-8601 time with a time zone")
 
     expires_at = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -121,14 +147,15 @@ def classify_claude_status(payload: Any, now: dt.datetime, warn_hours: float) ->
         return _result(agent, STATUS_EXPIRED, f"login expired at {expires_at}; {relogin}",
                        expires_at, remaining)
     if remaining < warn_hours * 3600:
+        # No "time left" here: it changes every run and would defeat text deduplication.
         return _result(agent, STATUS_EXPIRING,
-                       f"login expires {expires_at} ({_format_left(remaining)}); {relogin} before then",
+                       f"login expires {expires_at}, less than {warn_hours:g}h away; {relogin} before then",
                        expires_at, remaining)
     return _result(agent, STATUS_OK, f"login expires {expires_at} ({_format_left(remaining)})",
                    expires_at, remaining)
 
 
-def check_claude(claude_bin: str, now: dt.datetime, warn_hours: float,
+def check_claude(claude_bin: str, home: str, now: dt.datetime, warn_hours: float,
                  timeout_s: float = CLAUDE_STATUS_TIMEOUT_S) -> Dict[str, Any]:
     agent = "claude"
     try:
@@ -137,8 +164,9 @@ def check_claude(claude_bin: str, now: dt.datetime, warn_hours: float,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout_s,
-            env=_scrubbed_env(),
+            env=_job_env(home),
         )
     except FileNotFoundError:
         return _result(agent, STATUS_UNKNOWN, f"claude CLI not found ({claude_bin})")
@@ -159,24 +187,29 @@ def check_claude(claude_bin: str, now: dt.datetime, warn_hours: float,
 
 
 def check_agy(home: str) -> Dict[str, Any]:
+    """OK when any known token file has content. Reads one byte of it, never more, and never runs agy."""
     agent = "agy"
+    relogin = "log in again with `SSH_CONNECTION=1 agy` on the host"
     token_dir = os.path.join(home, ".gemini", "antigravity-cli")
+    empty, unreadable = [], []
     for name in AGY_TOKEN_NAMES:
-        path = os.path.join(token_dir, name)
         try:
-            with open(path, "rb") as fh:
+            with open(os.path.join(token_dir, name), "rb") as fh:
                 has_content = bool(fh.read(1))
         except FileNotFoundError:
             continue
         except OSError as exc:
-            return _result(agent, STATUS_UNKNOWN, f"token file {name} is not readable ({type(exc).__name__})")
+            unreadable.append(f"{name} ({type(exc).__name__})")
+            continue
         if has_content:
             return _result(agent, STATUS_OK, f"token file {name} present; agy reports no expiry date")
-        return _result(agent, STATUS_EXPIRED,
-                       f"token file {name} is empty; log in again with `SSH_CONNECTION=1 agy` on the host")
+        empty.append(name)
+    if unreadable:
+        return _result(agent, STATUS_UNKNOWN, f"token file not readable: {', '.join(unreadable)}")
+    if empty:
+        return _result(agent, STATUS_EXPIRED, f"token file empty: {', '.join(empty)}; {relogin}")
     return _result(agent, STATUS_EXPIRED,
-                   f"no token file in {token_dir} (it may have moved to the desktop keyring); "
-                   "log in again with `SSH_CONNECTION=1 agy` on the host")
+                   f"no token file in {token_dir} (it may have moved to the desktop keyring); {relogin}")
 
 
 def run_checks(agents: List[str], claude_bin: str, home: str, warn_hours: float,
@@ -184,10 +217,13 @@ def run_checks(agents: List[str], claude_bin: str, home: str, warn_hours: float,
     now = now or dt.datetime.now(dt.timezone.utc)
     results = []
     for agent in agents:
-        if agent == "claude":
-            results.append(check_claude(claude_bin, now, warn_hours))
-        elif agent == "agy":
-            results.append(check_agy(home))
+        try:
+            if agent == "claude":
+                results.append(check_claude(claude_bin, home, now, warn_hours))
+            elif agent == "agy":
+                results.append(check_agy(home))
+        except Exception as exc:  # a crashed check must still print an ALERT line, never nothing
+            results.append(_result(agent, STATUS_UNKNOWN, f"check crashed ({type(exc).__name__})"))
     return {
         "status": "alert" if any(r["alert"] for r in results) else "ok",
         "checked_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -219,13 +255,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help=f"alert when less than this many hours are left (default {DEFAULT_WARN_HOURS:g})")
     parser.add_argument("--agents", type=_parse_agents, default=list(KNOWN_AGENTS),
                         help="comma-separated agents to check (default claude,agy)")
-    parser.add_argument("--claude-bin", default="claude", help="claude CLI to run (default: claude on PATH)")
+    parser.add_argument("--claude-bin", default=None,
+                        help="claude CLI to run (default: claude on PATH, else <home>/.local/bin/claude)")
     parser.add_argument("--home", default=os.path.expanduser("~"),
-                        help="home directory holding the agy token (default: $HOME)")
+                        help="home whose logins are checked: claude's HOME and the agy token (default: $HOME)")
     parser.add_argument("--json", action="store_true", help="print one JSON object")
     args = parser.parse_args(argv)
 
-    report = run_checks(args.agents, args.claude_bin, args.home, args.warn_hours)
+    report = run_checks(args.agents, resolve_claude_bin(args.claude_bin, args.home), args.home,
+                        args.warn_hours)
     if args.json:
         print(json.dumps(report, sort_keys=True))
     else:
