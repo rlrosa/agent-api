@@ -1,0 +1,237 @@
+"""scripts/check-auth-expiry: the watchdog alerts before a claude login expires, and never reads
+"could not check" as "fine"."""
+
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SCRIPT = os.path.join(REPO_ROOT, "scripts", "check-auth-expiry")
+NOW = dt.datetime(2026, 12, 20, 12, 0, 0, tzinfo=dt.timezone.utc)
+SECRET_FIELDS = {"email": "owner@example.com", "orgId": "org-secret-123", "orgName": "Secret Org"}
+
+
+def _load():
+    loader = importlib.machinery.SourceFileLoader("check_auth_expiry_mod", SCRIPT)
+    spec = importlib.util.spec_from_loader("check_auth_expiry_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+mod = _load()
+
+
+def _iso(when: dt.datetime) -> str:
+    return when.strftime("%Y-%m-%dT%H:%M:%S.123Z")
+
+
+def _status(**overrides):
+    payload = {"loggedIn": True, "authMethod": "claude.ai", **SECRET_FIELDS}
+    payload.update(overrides)
+    return payload
+
+
+def _fake_claude(tmp_path, stdout: str, exit_code: int = 0, sleep_s: float = 0) -> str:
+    """A stand-in `claude` that records its argv and env, then prints `stdout`."""
+    path = tmp_path / "claude"
+    path.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import json, os, sys, time
+        with open({str(tmp_path / 'call.json')!r}, "w") as fh:
+            json.dump({{"argv": sys.argv[1:], "dbus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
+                       "ssh": os.environ.get("SSH_CONNECTION")}}, fh)
+        time.sleep({sleep_s})
+        sys.stdout.write({stdout!r})
+        sys.exit({exit_code})
+        """))
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return str(path)
+
+
+def _run_script(*args, env=None):
+    return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True,
+                          timeout=20, env=env)
+
+
+# --- claude: the 72-hour threshold -------------------------------------------------------------
+
+@pytest.mark.parametrize("hours_left, status", [
+    (500, "ok"),
+    (72.02, "ok"),
+    (71.98, "expiring_soon"),
+    (2, "expiring_soon"),
+    (0, "expired"),
+    (-5, "expired"),
+])
+def test_claude_login_alerts_only_under_the_warning_window(hours_left, status):
+    expires = NOW + dt.timedelta(hours=hours_left)
+    r = mod.classify_claude_status(_status(loginExpiresAt=_iso(expires)), NOW, 72)
+    assert r["status"] == status
+    assert r["alert"] is (status != "ok")
+    assert r["expires_at"] == expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # _iso() adds the CLI's .123 milliseconds; seconds_remaining truncates toward zero.
+    assert r["seconds_remaining"] == int((expires + dt.timedelta(milliseconds=123) - NOW).total_seconds())
+
+
+def test_warning_window_is_configurable():
+    expires = NOW + dt.timedelta(hours=100)
+    payload = _status(loginExpiresAt=_iso(expires))
+    assert mod.classify_claude_status(payload, NOW, 72)["status"] == "ok"
+    assert mod.classify_claude_status(payload, NOW, 120)["status"] == "expiring_soon"
+
+
+def test_expiring_login_says_how_long_is_left_and_what_to_do():
+    r = mod.classify_claude_status(_status(loginExpiresAt=_iso(NOW + dt.timedelta(hours=41, minutes=5))), NOW, 72)
+    assert "1d 17h left" in r["detail"]
+    assert "claude auth login" in r["detail"]
+
+
+def test_logged_out_claude_is_an_alert():
+    r = mod.classify_claude_status({"loggedIn": False}, NOW, 72)
+    assert r["status"] == "expired" and r["alert"]
+
+
+@pytest.mark.parametrize("payload", [
+    _status(),                                    # OAuth login without an expiry: CLI output changed
+    _status(loginExpiresAt="next tuesday"),
+    _status(loginExpiresAt="2027-01-11T19:11:36"),  # no time zone: refuse to guess
+    _status(loginExpiresAt=1767225600),
+    ["not", "an", "object"],
+])
+def test_unreadable_claude_expiry_is_an_alert_not_ok(payload):
+    r = mod.classify_claude_status(payload, NOW, 72)
+    assert r["status"] == "unknown" and r["alert"]
+
+
+def test_non_oauth_login_without_expiry_is_ok():
+    r = mod.classify_claude_status({"loggedIn": True, "authMethod": "api_key"}, NOW, 72)
+    assert r["status"] == "ok" and not r["alert"]
+
+
+# --- claude: running the CLI -----------------------------------------------------------------------
+
+def test_claude_cli_runs_without_dbus_and_with_ssh_connection(tmp_path, monkeypatch):
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    out = json.dumps(_status(loginExpiresAt=_iso(NOW + dt.timedelta(days=20))))
+    r = mod.check_claude(_fake_claude(tmp_path, out), NOW, 72)
+    assert r["status"] == "ok"
+    call = json.loads((tmp_path / "call.json").read_text())
+    assert call == {"argv": ["auth", "status", "--json"], "dbus": None, "ssh": "1"}
+
+
+def test_logged_out_cli_with_nonzero_exit_still_reports_expired(tmp_path):
+    r = mod.check_claude(_fake_claude(tmp_path, json.dumps({"loggedIn": False}), exit_code=1), NOW, 72)
+    assert r["status"] == "expired"
+
+
+@pytest.mark.parametrize("stdout, exit_code", [("", 1), ("Error: something broke", 0)])
+def test_claude_cli_without_json_is_an_alert(tmp_path, stdout, exit_code):
+    r = mod.check_claude(_fake_claude(tmp_path, stdout, exit_code=exit_code), NOW, 72)
+    assert r["status"] == "unknown" and r["alert"]
+    assert stdout == "" or stdout not in r["detail"]
+
+
+def test_missing_claude_cli_is_an_alert(tmp_path):
+    r = mod.check_claude(str(tmp_path / "no-such-claude"), NOW, 72)
+    assert r["status"] == "unknown" and "not found" in r["detail"]
+
+
+def test_hung_claude_cli_times_out_as_an_alert(tmp_path):
+    r = mod.check_claude(_fake_claude(tmp_path, "{}", sleep_s=10), NOW, 72, timeout_s=0.5)
+    assert r["status"] == "unknown" and "timed out" in r["detail"]
+
+
+# --- agy: token file presence ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["antigravity-oauth-token", "antigravity-oauth-token-unified"])
+def test_agy_token_file_present_is_ok(tmp_path, name):
+    token_dir = tmp_path / ".gemini" / "antigravity-cli"
+    token_dir.mkdir(parents=True)
+    (token_dir / name).write_text('{"refresh_token": "do-not-print"}')
+    r = mod.check_agy(str(tmp_path))
+    assert r["status"] == "ok" and not r["alert"]
+    assert "do-not-print" not in json.dumps(r)
+
+
+def test_agy_missing_token_file_is_an_alert(tmp_path):
+    r = mod.check_agy(str(tmp_path))
+    assert r["status"] == "expired" and r["alert"]
+    assert "SSH_CONNECTION=1 agy" in r["detail"]
+
+
+def test_agy_empty_token_file_is_an_alert(tmp_path):
+    token_dir = tmp_path / ".gemini" / "antigravity-cli"
+    token_dir.mkdir(parents=True)
+    (token_dir / "antigravity-oauth-token").write_text("")
+    assert mod.check_agy(str(tmp_path))["status"] == "expired"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_agy_unreadable_token_file_is_an_alert(tmp_path):
+    token_dir = tmp_path / ".gemini" / "antigravity-cli"
+    token_dir.mkdir(parents=True)
+    token = token_dir / "antigravity-oauth-token"
+    token.write_text("x")
+    token.chmod(0)
+    try:
+        assert mod.check_agy(str(tmp_path))["status"] == "unknown"
+    finally:
+        token.chmod(0o600)
+
+
+# --- the script end to end: exit code, output, no secrets ------------------------------------------
+
+def _home_with_agy_token(tmp_path):
+    home = tmp_path / "home"
+    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("token")
+    return str(home)
+
+
+def test_script_exits_zero_when_every_login_is_healthy(tmp_path):
+    expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=20)
+    claude = _fake_claude(tmp_path, json.dumps(_status(loginExpiresAt=_iso(expires))))
+    proc = _run_script("--claude-bin", claude, "--home", _home_with_agy_token(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0].startswith("OK claude: login expires ")
+    assert lines[1].startswith("OK agy: ")
+
+
+def test_script_exits_one_and_names_the_expiring_login(tmp_path):
+    expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=30)
+    claude = _fake_claude(tmp_path, json.dumps(_status(loginExpiresAt=_iso(expires))))
+    proc = _run_script("--claude-bin", claude, "--home", _home_with_agy_token(tmp_path), "--json")
+    assert proc.returncode == 1
+    report = json.loads(proc.stdout)
+    assert report["status"] == "alert" and report["warn_hours"] == 72
+    by_agent = {r["agent"]: r for r in report["agents"]}
+    assert by_agent["claude"]["status"] == "expiring_soon"
+    assert 29 * 3600 < by_agent["claude"]["seconds_remaining"] <= 30 * 3600
+    assert by_agent["agy"]["status"] == "ok"
+    for secret in SECRET_FIELDS.values():
+        assert secret not in proc.stdout + proc.stderr
+
+
+def test_script_checks_only_the_agents_asked_for(tmp_path):
+    proc = _run_script("--agents", "agy", "--home", str(tmp_path), "--claude-bin", str(tmp_path / "absent"))
+    assert proc.returncode == 1
+    assert proc.stdout.splitlines() == [line for line in proc.stdout.splitlines() if line.startswith("ALERT agy:")]
+    assert len(proc.stdout.splitlines()) == 1
+
+
+@pytest.mark.parametrize("args", [["--agents", "codex"], ["--agents", ""], ["--warn-hours", "0"],
+                                  ["--warn-hours", "-3"]])
+def test_script_rejects_bad_arguments(args):
+    proc = _run_script(*args)
+    assert proc.returncode == 2
