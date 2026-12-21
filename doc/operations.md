@@ -46,7 +46,9 @@ operator can log in again by hand before jobs start failing:
 - **claude**: reads `loginExpiresAt` from `claude auth status --json`. It alerts when the login
   has expired, when no one is logged in, or when less than 72 hours are left (`--warn-hours`).
 - **agy**: keeps a refresh token on disk and reports no expiry date. The check alerts only when
-  no readable, non-empty token file is in `~/.gemini/antigravity-cli/`.
+  no readable, non-empty token file is in `~/.gemini/antigravity-cli/`. Either file name
+  counts (`antigravity-oauth-token-unified`, or agy 1.3.5's `antigravity-oauth-token`), so a stale
+  file of the old name can read as OK after the new one is gone.
 - A check that cannot run (CLI missing, a timeout, output it cannot parse) is an alert too.
 
 It prints one `OK <agent>: ...` or `ALERT <agent>: ...` line per agent (or one JSON object with
