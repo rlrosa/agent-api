@@ -6,11 +6,15 @@ agent-api runs `claude` and `agy` under bwrap with the host's cached credentials
 read-only. When a login expires, every job for that agent fails. This check warns before
 that happens, so the operator can log in again by hand.
 
-  claude  `claude auth status --json` reports `loginExpiresAt`. ALERT when the login has
-          expired, is missing, or has less than --warn-hours left (default 72).
+  claude  `claude auth status --json` reports `loginExpiresAt`, the latest day the login can
+          end. It can end up to 3 days sooner (LOGIN_END_RANGE_HOURS), so the time left is
+          counted to the earliest end. ALERT when the login has expired, is missing, or has
+          less than --warn-hours left (default 72).
           When the service's env file sets CLAUDE_CODE_OAUTH_TOKEN, jobs use that token and not
           the login, so the token is checked instead. The CLI reports no expiry date for it: the
           date comes from CLAUDE_TOKEN_EXPIRES in the same file. ALERT when none is recorded.
+          --host-login checks the login even then: interactive sessions on the host use it.
+          --env-file points at another service's file, to check the token that service uses.
   agy     agy keeps a refresh token on disk and reports no expiry date. ALERT only when
           no readable, non-empty token file is present.
 
@@ -40,6 +44,10 @@ import sys
 from typing import Any, Dict, List, Optional
 
 DEFAULT_WARN_HOURS = 72.0
+# `claude auth status --text` prints "Sign-in ends: between <3 days earlier> and <loginExpiresAt>", and
+# https://code.claude.com/docs/en/authentication says to sign in again before the earlier date. The JSON
+# output has only the later one.
+LOGIN_END_RANGE_HOURS = 72
 CLAUDE_STATUS_TIMEOUT_S = 30
 KNOWN_AGENTS = ("claude", "agy")
 CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
@@ -50,7 +58,7 @@ AGY_TOKEN_NAMES = ("antigravity-oauth-token-unified", "antigravity-oauth-token")
 KNOWN_AUTH_METHODS = ("claude.ai", "api_key", "oauth_token", "console")
 
 CLAUDE_RELOGIN = 'run "claude auth login" on the agent-api host'
-CLAUDE_NEW_TOKEN = 'run "claude setup-token" and replace it in the agent-api env file'
+SERVICE_ENV_LABEL = "the agent-api env file"
 
 STATUS_OK = "ok"
 STATUS_EXPIRING = "expiring_soon"
@@ -161,22 +169,27 @@ def _format_left(seconds: int) -> str:
 
 
 def _classify_expiry(what: str, expires: dt.datetime, now: dt.datetime, warn_hours: float,
-                     renew: str) -> Dict[str, Any]:
+                     renew: str, range_hours: float = 0) -> Dict[str, Any]:
+    """`expires` is the latest end; the credential may stop working up to `range_hours` earlier."""
     expires_at = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
     remaining = int((expires - now).total_seconds())
     if remaining <= 0:
         return _result("claude", STATUS_EXPIRED, f"{what} expired at {expires_at}; {renew}",
                        expires_at, remaining)
-    if remaining < warn_hours * 3600:
+    to_earliest = remaining - int(range_hours * 3600)
+    earliest = (now + dt.timedelta(seconds=to_earliest)).strftime("%Y-%m-%d")
+    when = f"ends between {earliest} and {expires_at}" if range_hours else f"expires {expires_at}"
+    if to_earliest < warn_hours * 3600:
         # No "time left" here: it changes every run and would defeat text deduplication.
         return _result("claude", STATUS_EXPIRING,
-                       f"{what} expires {expires_at}, less than {warn_hours:g}h away; {renew} before then",
+                       f"{what} {when}, less than {warn_hours:g}h away; {renew} before then",
                        expires_at, remaining)
-    return _result("claude", STATUS_OK, f"{what} expires {expires_at} ({_format_left(remaining)})",
+    return _result("claude", STATUS_OK, f"{what} {when} ({_format_left(to_earliest)})",
                    expires_at, remaining)
 
 
-def classify_claude_token(payload: Any, expires: str, now: dt.datetime, warn_hours: float) -> Dict[str, Any]:
+def classify_claude_token(payload: Any, expires: str, now: dt.datetime, warn_hours: float,
+                          env_label: str = SERVICE_ENV_LABEL) -> Dict[str, Any]:
     """Like classify_claude_status, for a service that gives its claude jobs a long-lived token.
 
     `auth status` only says which credential claude picks. It does not test the token.
@@ -188,17 +201,18 @@ def classify_claude_token(payload: Any, expires: str, now: dt.datetime, warn_hou
     if payload.get("loggedIn") is not True or method != "oauth_token":
         shown = method if method in KNOWN_AUTH_METHODS else "another method or none"
         return _result(agent, STATUS_UNKNOWN,
-                       f"{CLAUDE_TOKEN_ENV} is set for agent-api, but claude would not use it ({shown})")
+                       f"{CLAUDE_TOKEN_ENV} is set in {env_label}, but claude would not use it ({shown})")
     if not expires:
         return _result(agent, STATUS_UNKNOWN,
                        f"jobs use {CLAUDE_TOKEN_ENV}, but the day it ends is not recorded; "
-                       f"set {CLAUDE_TOKEN_EXPIRES}=YYYY-MM-DD in the agent-api env file")
+                       f"set {CLAUDE_TOKEN_EXPIRES}=YYYY-MM-DD in {env_label}")
     try:
         day = dt.datetime.strptime(expires, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
     except ValueError:
         # Never echo the value: it sits next to the token and may be a mispasted one.
         return _result(agent, STATUS_UNKNOWN, f"{CLAUDE_TOKEN_EXPIRES} is not a YYYY-MM-DD date")
-    return _classify_expiry(CLAUDE_TOKEN_ENV, day, now, warn_hours, CLAUDE_NEW_TOKEN)
+    return _classify_expiry(CLAUDE_TOKEN_ENV, day, now, warn_hours,
+                            f'run "claude setup-token" and replace it in {env_label}')
 
 
 def classify_claude_status(payload: Any, now: dt.datetime, warn_hours: float) -> Dict[str, Any]:
@@ -227,17 +241,19 @@ def classify_claude_status(payload: Any, now: dt.datetime, warn_hours: float) ->
     except (ValueError, OverflowError):
         return _result(agent, STATUS_UNKNOWN, "loginExpiresAt is not an ISO-8601 time with a time zone")
 
-    return _classify_expiry("login", expires, now, warn_hours, relogin)
+    return _classify_expiry("login", expires, now, warn_hours, relogin, LOGIN_END_RANGE_HOURS)
 
 
 def check_claude(claude_bin: str, home: str, now: dt.datetime, warn_hours: float,
-                 timeout_s: float = CLAUDE_STATUS_TIMEOUT_S, env_file: Optional[str] = None) -> Dict[str, Any]:
+                 timeout_s: float = CLAUDE_STATUS_TIMEOUT_S, env_file: Optional[str] = None,
+                 env_label: str = SERVICE_ENV_LABEL) -> Dict[str, Any]:
+    """`env_file` None means the host login, whatever token a service may have."""
     agent = "claude"
     try:
         service_env = read_service_env(env_file) if env_file else {}
     except OSError as exc:
         return _result(agent, STATUS_UNKNOWN,
-                       f"cannot read the agent-api env file, so the login jobs use is unknown ({type(exc).__name__})")
+                       f"cannot read {env_label}, so the login jobs use is unknown ({type(exc).__name__})")
     token_env = _token_job_env(service_env)
     try:
         proc = subprocess.run(
@@ -265,7 +281,8 @@ def check_claude(claude_bin: str, home: str, now: dt.datetime, warn_hours: float
         return _result(agent, STATUS_UNKNOWN,
                        f"`claude auth status` printed no JSON (exit {proc.returncode})")
     if token_env:
-        return classify_claude_token(payload, service_env.get(CLAUDE_TOKEN_EXPIRES, ""), now, warn_hours)
+        return classify_claude_token(payload, service_env.get(CLAUDE_TOKEN_EXPIRES, ""), now, warn_hours,
+                                     env_label)
     return classify_claude_status(payload, now, warn_hours)
 
 
@@ -296,13 +313,15 @@ def check_agy(home: str) -> Dict[str, Any]:
 
 
 def run_checks(agents: List[str], claude_bin: str, home: str, warn_hours: float,
-               now: Optional[dt.datetime] = None, env_file: Optional[str] = None) -> Dict[str, Any]:
+               now: Optional[dt.datetime] = None, env_file: Optional[str] = None,
+               env_label: str = SERVICE_ENV_LABEL) -> Dict[str, Any]:
     now = now or dt.datetime.now(dt.timezone.utc)
     results = []
     for agent in agents:
         try:
             if agent == "claude":
-                results.append(check_claude(claude_bin, home, now, warn_hours, env_file=env_file))
+                results.append(check_claude(claude_bin, home, now, warn_hours, env_file=env_file,
+                                            env_label=env_label))
             elif agent == "agy":
                 results.append(check_agy(home))
         except Exception as exc:  # a crashed check must still print an ALERT line, never nothing
@@ -342,16 +361,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="claude CLI to run (default: claude on PATH, else <home>/.local/bin/claude)")
     parser.add_argument("--home", default=os.path.expanduser("~"),
                         help="home whose logins are checked: claude's HOME and the agy token (default: $HOME)")
-    parser.add_argument("--env-file", default=None,
-                        help="env file of agent-api.service (default: <home>/.config/agent-api/env)")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--env-file", default=None,
+                       help="env file of the service whose claude login is checked "
+                            "(default: agent-api's, <home>/.config/agent-api/env)")
+    which.add_argument("--host-login", action="store_true",
+                       help="check the host's claude login, which interactive sessions use, even when "
+                            "the service has a token of its own")
     parser.add_argument("--json", action="store_true", help="print one JSON object")
     args = parser.parse_args(argv)
 
     if args.env_file and not os.path.exists(args.env_file):
         parser.error("--env-file does not exist")
+    env_file, env_label = os.path.join(args.home, ".config", "agent-api", "env"), SERVICE_ENV_LABEL
+    if args.host_login:
+        env_file = None
+    elif args.env_file:
+        env_file = env_label = args.env_file
     report = run_checks(args.agents, resolve_claude_bin(args.claude_bin, args.home), args.home,
-                        args.warn_hours,
-                        env_file=args.env_file or os.path.join(args.home, ".config", "agent-api", "env"))
+                        args.warn_hours, env_file=env_file, env_label=env_label)
     if args.json:
         print(json.dumps(report, sort_keys=True))
     else:

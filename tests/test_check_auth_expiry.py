@@ -63,10 +63,13 @@ def _run_script(*args, env=None):
 
 # --- claude: the 72-hour threshold -------------------------------------------------------------
 
+# `loginExpiresAt` is the latest end; the login can stop working 72 hours before it. So the 72 hours of
+# warning start 144 hours before `loginExpiresAt`.
 @pytest.mark.parametrize("hours_left, status", [
     (500, "ok"),
-    (72.02, "ok"),
-    (71.98, "expiring_soon"),
+    (144.02, "ok"),
+    (143.98, "expiring_soon"),
+    (71, "expiring_soon"),  # may already have ended
     (2, "expiring_soon"),
     (0, "expired"),
     (-5, "expired"),
@@ -82,7 +85,7 @@ def test_claude_login_alerts_only_under_the_warning_window(hours_left, status):
 
 
 def test_warning_window_is_configurable():
-    expires = NOW + dt.timedelta(hours=100)
+    expires = NOW + dt.timedelta(hours=172)
     payload = _status(loginExpiresAt=_iso(expires))
     assert mod.classify_claude_status(payload, NOW, 72)["status"] == "ok"
     assert mod.classify_claude_status(payload, NOW, 120)["status"] == "expiring_soon"
@@ -98,13 +101,14 @@ def test_expiring_alert_text_is_stable_between_runs_and_says_what_to_do():
     assert first["status"] == later["status"] == "expiring_soon"
     assert first["detail"] == later["detail"]
     assert expires.strftime("%Y-%m-%dT%H:%M:%SZ") in first["detail"]
+    assert f"between {(expires - dt.timedelta(days=3)).strftime('%Y-%m-%d')} and" in first["detail"]
     assert "claude auth login" in first["detail"]
     assert first["seconds_remaining"] != later["seconds_remaining"]
 
 
 def test_ok_line_still_shows_time_left():
     r = mod.classify_claude_status(_status(loginExpiresAt=_iso(NOW + dt.timedelta(days=21, hours=16))), NOW, 72)
-    assert r["status"] == "ok" and "21d 16h left" in r["detail"]
+    assert r["status"] == "ok" and "18d 16h left" in r["detail"]
 
 
 def test_logged_out_claude_is_an_alert():
@@ -250,7 +254,7 @@ def test_variables_passed_through_to_jobs_are_seen_because_they_can_outrank_the_
                                    [f"#CLAUDE_CODE_OAUTH_TOKEN={TOKEN}"],
                                    ["CLAUDE_TOKEN_EXPIRES=2020-01-01", "PASSTHROUGH_ENV=API_KEY"]])
 @pytest.mark.parametrize("hours_left, code", [(500, 0), (30, 1)])
-def test_without_a_token_the_script_reports_the_login_exactly_as_before(tmp_path, monkeypatch, lines, hours_left, code):
+def test_without_a_token_the_script_reports_the_login(tmp_path, monkeypatch, lines, hours_left, code):
     home = _home_with_agy_token(tmp_path)
     if lines is not None:
         _env_file(tmp_path / "home", *lines)
@@ -259,8 +263,9 @@ def test_without_a_token_the_script_reports_the_login_exactly_as_before(tmp_path
     claude = _fake_claude(tmp_path, json.dumps(_status(loginExpiresAt=_iso(expires))))
     proc = _run_script("--claude-bin", claude, "--home", home)
     at = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
-    expected = (f"OK claude: login expires {at} (20d 20h left)" if code == 0 else
-                f'ALERT claude: login expires {at}, less than 72h away; run "claude auth login" on the agent-api host before then')
+    earliest = (expires - dt.timedelta(days=3)).strftime("%Y-%m-%d")
+    expected = (f"OK claude: login ends between {earliest} and {at} (17d 20h left)" if code == 0 else
+                f'ALERT claude: login ends between {earliest} and {at}, less than 72h away; run "claude auth login" on the agent-api host before then')
     assert proc.returncode == code and proc.stdout.splitlines()[0] == expected
     env = {k for k in _called_env(tmp_path)["env"] if k not in ("PWD", "SHLVL", "_", "LC_CTYPE")}
     assert env == {"HOME", "PATH", "SSH_CONNECTION"}
@@ -287,6 +292,33 @@ def test_script_finds_the_token_in_the_default_env_file_and_never_prints_it(tmp_
         proc = _run_script("--claude-bin", claude, "--home", home, *args)
         assert proc.returncode == 0 and "CLAUDE_CODE_OAUTH_TOKEN" in proc.stdout
         assert TOKEN not in proc.stdout + proc.stderr
+
+
+def test_host_login_is_checked_even_when_the_service_has_a_token(tmp_path):
+    # Interactive sessions use the login: a token for jobs must not hide that it is about to end.
+    home = _home_with_agy_token(tmp_path)
+    _env_file(tmp_path / "home", f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}", "CLAUDE_TOKEN_EXPIRES=2099-01-01")
+    expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=30)
+    claude = _fake_claude(tmp_path, json.dumps(_status(loginExpiresAt=_iso(expires))))
+    proc = _run_script("--claude-bin", claude, "--home", home, "--agents", "claude", "--host-login")
+    assert proc.returncode == 1 and proc.stdout.startswith("ALERT claude: login ends between ")
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in _called_env(tmp_path)["env"]
+
+
+def test_another_services_token_is_checked_and_the_alert_names_its_env_file(tmp_path):
+    home = _home_with_agy_token(tmp_path)
+    _env_file(tmp_path / "home", f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}", "CLAUDE_TOKEN_EXPIRES=2099-01-01")
+    other = tmp_path / "watchers.env"
+    other.write_text(f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}\nCLAUDE_TOKEN_EXPIRES=2020-01-01\n")
+    claude = _fake_claude(tmp_path, json.dumps(TOKEN_STATUS))
+    proc = _run_script("--claude-bin", claude, "--home", home, "--agents", "claude", "--env-file", str(other))
+    assert proc.returncode == 1 and str(other) in proc.stdout and "agent-api" not in proc.stdout
+    assert TOKEN not in proc.stdout + proc.stderr
+
+
+def test_host_login_and_env_file_exclude_each_other(tmp_path):
+    proc = _run_script("--host-login", "--env-file", _env_file(tmp_path))
+    assert proc.returncode == 2 and proc.stdout == ""
 
 
 # --- agy: token file presence ----------------------------------------------------------------------
@@ -351,7 +383,7 @@ def test_script_exits_zero_when_every_login_is_healthy(tmp_path):
     proc = _run_script("--claude-bin", claude, "--home", _home_with_agy_token(tmp_path))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     lines = proc.stdout.splitlines()
-    assert lines[0].startswith("OK claude: login expires ")
+    assert lines[0].startswith("OK claude: login ends between ")
     assert lines[1].startswith("OK agy: ")
 
 
