@@ -15,6 +15,7 @@ from app.agents import (
     record_model_fallback,
     strip_model_tier,
 )
+from app.claude_token import CLAUDE_TOKEN_ENV, claude_oauth_token, mask_token
 from app.config import get_settings
 from app.db import finish_job, get_job, set_job_effective_model
 
@@ -105,7 +106,8 @@ def kill_active_job_process(job_id: str) -> bool:
 
 
 
-def build_scrubbed_env(settings) -> Dict[str, str]:
+def build_scrubbed_env(settings, agent: Optional[str] = None) -> Dict[str, str]:
+    """The environment for an agent subprocess. Pass `agent`: only `claude` gets the Claude token."""
     allowed_keys = {"PATH", "HOME"}
     if settings.passthrough_env:
         for name in settings.passthrough_env.split(","):
@@ -127,6 +129,12 @@ def build_scrubbed_env(settings) -> Dict[str, str]:
     # instead of probing D-Bus / gnome-keyring-daemon and migrating/deleting the file token.
     scrubbed.pop("DBUS_SESSION_BUS_ADDRESS", None)
     scrubbed["SSH_CONNECTION"] = "1"
+
+    # The Claude token goes to claude and nobody else, even if PASSTHROUGH_ENV names it.
+    scrubbed.pop(CLAUDE_TOKEN_ENV, None)
+    token = claude_oauth_token()
+    if agent == "claude" and token:
+        scrubbed[CLAUDE_TOKEN_ENV] = token
 
     return scrubbed
 
@@ -207,7 +215,8 @@ def wrap_cmd_with_bwrap(cmd: List[str], workspace_path: str, agent: str) -> List
         claude_dir = os.path.join(home_dir, ".claude")
         bwrap_cmd.extend(["--tmpfs", claude_dir])
         cred_file = os.path.join(claude_dir, ".credentials.json")
-        if os.path.exists(cred_file):
+        # With a token configured, claude never reads the host login, so the sandbox does not get it.
+        if not claude_oauth_token() and os.path.exists(cred_file):
             bwrap_cmd.extend([
                 "--ro-bind", cred_file, cred_file,
             ])
@@ -257,7 +266,7 @@ async def run_job(
 
     os.makedirs(attachments_path, exist_ok=True)
 
-    env = build_scrubbed_env(settings)
+    env = build_scrubbed_env(settings, agent_name)
     prompt = job["prompt"]
     raw_argv: Optional[List[str]] = None
 
@@ -359,8 +368,9 @@ async def run_job(
             timeout=deadline - time.monotonic(),
         )
 
-        stdout_str = stdout_data.decode("utf-8", errors="replace")
-        stderr_str = stderr_data.decode("utf-8", errors="replace")
+        # Mask before anything below stores, logs or returns the output.
+        stdout_str = mask_token(stdout_data.decode("utf-8", errors="replace"))
+        stderr_str = mask_token(stderr_data.decode("utf-8", errors="replace"))
         exit_code = proc.returncode
 
 
@@ -491,7 +501,7 @@ async def run_job(
 
     except Exception as exc:
         status = "failed"
-        error_msg = str(exc)
+        error_msg = mask_token(str(exc))
         exit_code = -1
 
     finally:

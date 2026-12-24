@@ -191,6 +191,104 @@ def test_hung_claude_cli_times_out_as_an_alert(tmp_path):
     assert r["status"] == "unknown" and "timed out" in r["detail"]
 
 
+# --- claude: a long-lived token configured for the service ------------------------------------------------
+
+TOKEN = "sk-ant-oat01-MADEUP_for-tests-only"
+TOKEN_STATUS = {"loggedIn": True, "authMethod": "oauth_token", "loginExpiresAt": None}
+
+
+def _env_file(tmp_path, *lines):
+    path = tmp_path / ".config" / "agent-api" / "env"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(("API_KEY=service-key", *lines)) + "\n")
+    return str(path)
+
+
+def _called_env(tmp_path):
+    return json.loads((tmp_path / "call.json").read_text())
+
+
+@pytest.mark.parametrize("line", [f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}", f'CLAUDE_CODE_OAUTH_TOKEN="{TOKEN}"  '])
+def test_configured_token_is_checked_instead_of_the_expiring_login(tmp_path, line):
+    env_file = _env_file(tmp_path, line, "CLAUDE_TOKEN_EXPIRES=2027-12-20")
+    r = mod.check_claude(_fake_claude(tmp_path, json.dumps(TOKEN_STATUS)), str(tmp_path), NOW, 72, env_file=env_file)
+    assert r["status"] == "ok" and r["expires_at"] == "2027-12-20T00:00:00Z"
+    call = _called_env(tmp_path)
+    assert call["argv"] == ["auth", "status", "--json"]
+    assert call["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN and "API_KEY" not in call["env"]
+    assert TOKEN not in json.dumps(r)
+
+
+@pytest.mark.parametrize("recorded, status", [
+    ("2026-12-24", "ok"), ("2026-12-23", "expiring_soon"), ("2026-12-20", "expired"), ("", "unknown"),
+    (TOKEN, "unknown"), ("20/12/2027", "unknown"),
+])
+def test_recorded_token_expiry_drives_the_alert(recorded, status):
+    r = mod.classify_claude_token(TOKEN_STATUS, recorded, NOW, 72)
+    assert r["status"] == status and TOKEN not in r["detail"]
+    if status in ("expiring_soon", "expired"):
+        assert "claude setup-token" in r["detail"] and "auth login" not in r["detail"]
+
+
+@pytest.mark.parametrize("payload", [{"loggedIn": False, "authMethod": "none"}, _status(),
+                                     {"loggedIn": True, "authMethod": "api_key"}, {"loggedIn": True}, []])
+def test_token_set_but_claude_picks_another_login_is_an_alert(payload):
+    r = mod.classify_claude_token(payload, "2027-12-20", NOW, 72)
+    assert r["status"] == "unknown" and r["alert"]
+
+
+def test_variables_passed_through_to_jobs_are_seen_because_they_can_outrank_the_token(tmp_path):
+    env_file = _env_file(tmp_path, f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}", "PASSTHROUGH_ENV=ANTHROPIC_API_KEY, ABSENT",
+                         "ANTHROPIC_API_KEY=made-up")
+    out = json.dumps({"loggedIn": True, "authMethod": "api_key"})
+    r = mod.check_claude(_fake_claude(tmp_path, out), str(tmp_path), NOW, 72, env_file=env_file)
+    assert r["alert"] and "api_key" in r["detail"]
+    assert _called_env(tmp_path)["env"]["ANTHROPIC_API_KEY"] == "made-up"
+
+
+@pytest.mark.parametrize("lines", [None, [], ["CLAUDE_CODE_OAUTH_TOKEN="], ['CLAUDE_CODE_OAUTH_TOKEN=""'],
+                                   [f"#CLAUDE_CODE_OAUTH_TOKEN={TOKEN}"],
+                                   ["CLAUDE_TOKEN_EXPIRES=2020-01-01", "PASSTHROUGH_ENV=API_KEY"]])
+@pytest.mark.parametrize("hours_left, code", [(500, 0), (30, 1)])
+def test_without_a_token_the_script_reports_the_login_exactly_as_before(tmp_path, monkeypatch, lines, hours_left, code):
+    home = _home_with_agy_token(tmp_path)
+    if lines is not None:
+        _env_file(tmp_path / "home", *lines)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "from-the-watchdog-env")
+    expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours_left, minutes=5)
+    claude = _fake_claude(tmp_path, json.dumps(_status(loginExpiresAt=_iso(expires))))
+    proc = _run_script("--claude-bin", claude, "--home", home)
+    at = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+    expected = (f"OK claude: login expires {at} (20d 20h left)" if code == 0 else
+                f'ALERT claude: login expires {at}, less than 72h away; run "claude auth login" on the agent-api host before then')
+    assert proc.returncode == code and proc.stdout.splitlines()[0] == expected
+    env = {k for k in _called_env(tmp_path)["env"] if k not in ("PWD", "SHLVL", "_", "LC_CTYPE")}
+    assert env == {"HOME", "PATH", "SSH_CONNECTION"}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_unreadable_env_file_is_an_alert_because_the_login_in_use_is_unknown(tmp_path):
+    env_file = _env_file(tmp_path, f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}")
+    os.chmod(env_file, 0)
+    r = mod.check_claude(_fake_claude(tmp_path, json.dumps(_status())), str(tmp_path), NOW, 72, env_file=env_file)
+    assert r["status"] == "unknown" and "env file" in r["detail"]
+
+
+def test_a_mistyped_env_file_path_is_an_error_not_the_login(tmp_path):
+    proc = _run_script("--home", str(tmp_path), "--env-file", str(tmp_path / "typo"))
+    assert proc.returncode == 2 and proc.stdout == "" and "--env-file" in proc.stderr
+
+
+def test_script_finds_the_token_in_the_default_env_file_and_never_prints_it(tmp_path):
+    home = _home_with_agy_token(tmp_path)
+    _env_file(tmp_path / "home", f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}", "CLAUDE_TOKEN_EXPIRES=2099-01-01")
+    claude = _fake_claude(tmp_path, json.dumps(TOKEN_STATUS))
+    for args in ([], ["--json"]):
+        proc = _run_script("--claude-bin", claude, "--home", home, *args)
+        assert proc.returncode == 0 and "CLAUDE_CODE_OAUTH_TOKEN" in proc.stdout
+        assert TOKEN not in proc.stdout + proc.stderr
+
+
 # --- agy: token file presence ----------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", ["antigravity-oauth-token", "antigravity-oauth-token-unified"])

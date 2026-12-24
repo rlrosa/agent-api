@@ -21,6 +21,7 @@ untrusted.**
 | `app/config.py` | All settings. `get_settings()` reads env; see the shadowing trap below |
 | `app/agents.py` | Per-agent argv construction and the model/effort resolvers |
 | `app/runner.py` | Subprocess spawn, the `bwrap` sandbox, env scrubbing, timeout/kill, workspace lifecycle and the orphan reaper |
+| `app/claude_token.py` | The optional `CLAUDE_CODE_OAUTH_TOKEN` for `claude` jobs, and masking it in agent output |
 | `app/ratelimit.py` | The 5-layer rate-limit classifier and AIMD concurrency manager |
 | `app/dispatcher.py` | The claim/run loop; drives AIMD backoff/recovery |
 | `app/attachments.py` | URL fetching, the SSRF guard, filename sanitisation |
@@ -28,7 +29,7 @@ untrusted.**
 | `app/db.py` | SQLite access. Every job query must be scoped — see Invariants |
 | `app/static/dashboard.html` | Unauthenticated monitoring page |
 | `scripts/session-cli` | Stateful Python stdlib CLI & interactive REPL for `/v1/sessions` |
-| `scripts/check-auth-expiry` | Watchdog check: alerts when a claude login has under 72h left, or the agy token file is missing (see `doc/operations.md`) |
+| `scripts/check-auth-expiry` | Watchdog check: alerts when the claude login or token that jobs use has under 72h left, or the agy token file is missing (see `doc/operations.md`) |
 | `scripts/dev-server.sh` | Isolated side-by-side loopback dev server manager (default `:8091`, refuses `:8090`) |
 | `doc/sessions.md` | Comprehensive guide and protocol diagrams for warm /v1/sessions |
 | `doc/security-review-2026-08-10.md` | Full security review: findings, evidence, what's fixed |
@@ -107,6 +108,11 @@ re-opens it.
    limits are enforced per-chunk while streaming — never from a `Content-Length` the remote
    supplied.
 8. **Agent output is data, never a control signal** — see the classifier rule above.
+9. **`CLAUDE_CODE_OAUTH_TOKEN` reaches `claude` and nothing else.** `build_scrubbed_env(settings, agent)`
+   is the only place that hands it out: always pass `agent`, and never add the token to `Settings`, an
+   argv, a log line or `PASSTHROUGH_ENV`. Any new path that stores or returns agent output must go
+   through `mask_token()` (`TokenMaskStream` when text arrives in pieces). Masking is a backstop: it
+   catches the token as written, not an encoded copy.
 
 ## Traps this codebase has bitten people with
 

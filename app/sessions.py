@@ -20,6 +20,7 @@ from app.attachments import (
     get_upload_staging_dir,
     materialize_attachment,
 )
+from app.claude_token import TokenMaskStream, mask_token
 from app.config import Settings, get_settings
 from app.db import (
     _UNSET,
@@ -139,6 +140,28 @@ def _forward_progress(on_event: Optional[TurnEventCallback], mapper: Callable[..
         return
     for progress in events:
         _emit_turn_event(on_event, progress)
+
+
+class _MaskedTurnEvents:
+    """Passes progress events on with the Claude token masked, also when it is split between deltas."""
+
+    def __init__(self, on_event: TurnEventCallback):
+        self._on_event = on_event
+        self._mask = TokenMaskStream()
+
+    def __call__(self, evt: Dict[str, Any]) -> None:
+        if evt.get("type") != "text_delta":
+            self.flush()
+            _emit_turn_event(self._on_event, evt)
+            return
+        text = self._mask.feed(evt["text"])
+        if text:
+            _emit_turn_event(self._on_event, {**evt, "text": text})
+
+    def flush(self) -> None:
+        held = self._mask.flush()
+        if held:
+            _emit_turn_event(self._on_event, {"type": "text_delta", "text": held})
 
 
 def agy_progress_events(evt: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -285,7 +308,7 @@ class AgyStreamDriver:
             line_bytes = await stdout_reader.readline()
             if not line_bytes:
                 raise EOFError("Unexpected EOF from agy stream-json stdout before result event")
-            line = line_bytes.decode("utf-8", errors="replace").strip()
+            line = mask_token(line_bytes.decode("utf-8", errors="replace")).strip()
             if not line:
                 continue
 
@@ -408,7 +431,7 @@ class ClaudeStreamDriver:
             line_bytes = await stdout_reader.readline()
             if not line_bytes:
                 raise EOFError("Unexpected EOF from claude stream-json stdout before result event")
-            line = line_bytes.decode("utf-8", errors="replace").strip()
+            line = mask_token(line_bytes.decode("utf-8", errors="replace")).strip()
             if not line:
                 continue
 
@@ -584,12 +607,13 @@ async def _drain_stderr(
     """Continuously drains stderr to prevent child CLI deadlock when buffer >64 KiB,
     and aborts immediately across chunk boundaries if an interactive CLI login prompt appears."""
     rolling_tail = ""
+    mask = TokenMaskStream()
     try:
         while proc.returncode is None:
             chunk = await proc.stderr.read(4096)
             if not chunk:
                 break
-            text = chunk.decode("utf-8", errors="replace")
+            text = mask.feed(chunk.decode("utf-8", errors="replace"))
             buffer.append(text)
             if live is not None and live.auth_abort_reason is None:
                 window = (rolling_tail + text).lower()
@@ -617,6 +641,10 @@ async def _drain_stderr(
         pass
     except Exception as exc:
         logger.debug(f"stderr drain finished: {exc}")
+    finally:
+        held = mask.flush()
+        if held:
+            buffer.append(held)
 
 
 def _close_proc_pipes(proc: asyncio.subprocess.Process) -> None:
@@ -934,7 +962,7 @@ class SessionManager:
                     detail=str(conf_err),
                 )
 
-            env = build_scrubbed_env(settings)
+            env = build_scrubbed_env(settings, agent)
 
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -1451,6 +1479,7 @@ class SessionManager:
 
                     eff_timeout = float(turn_timeout or live.turn_timeout)
                     deadline = time.monotonic() + eff_timeout
+                    masked_events = _MaskedTurnEvents(on_event) if on_event is not None else None
 
                     try:
                         live.proc.stdin.write(input_bytes)
@@ -1468,7 +1497,7 @@ class SessionManager:
                                     settings=settings,
                                     prev_cum_usage=live.cumulative_usage,
                                     prev_cum_cost=live.cumulative_cost,
-                                    on_event=on_event,
+                                    on_event=masked_events,
                                 ),
                                 timeout=rem_timeout,
                             )
@@ -1479,7 +1508,7 @@ class SessionManager:
                                     model=live.model or "",
                                     settings=settings,
                                     prev_cum_usage=live.cumulative_usage,
-                                    on_event=on_event,
+                                    on_event=masked_events,
                                 ),
                                 timeout=rem_timeout,
                             )
@@ -1579,6 +1608,9 @@ class SessionManager:
                         live.status = "failed"
                         await self.close_session(session_id, reason="failed", error=err_msg, db_path=db_path)
                         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=err_msg)
+                    finally:
+                        if masked_events is not None:
+                            masked_events.flush()
 
                     response_text = result_data.get("response", "")
                     is_success = result_data.get("is_success", True)
