@@ -220,7 +220,7 @@ def test_configured_token_is_checked_instead_of_the_expiring_login(tmp_path, lin
 
 
 @pytest.mark.parametrize("recorded, status", [
-    ("2026-12-24", "ok"), ("2026-12-23", "expiring_soon"), ("2026-12-20", "expired"), ("", "ok"),
+    ("2026-12-24", "ok"), ("2026-12-23", "expiring_soon"), ("2026-12-20", "expired"), ("", "unknown"),
     (TOKEN, "unknown"), ("20/12/2027", "unknown"),
 ])
 def test_recorded_token_expiry_drives_the_alert(recorded, status):
@@ -274,9 +274,14 @@ def test_unreadable_env_file_is_an_alert_because_the_login_in_use_is_unknown(tmp
     assert r["status"] == "unknown" and "env file" in r["detail"]
 
 
+def test_a_mistyped_env_file_path_is_an_error_not_the_login(tmp_path):
+    proc = _run_script("--home", str(tmp_path), "--env-file", str(tmp_path / "typo"))
+    assert proc.returncode == 2 and proc.stdout == "" and "--env-file" in proc.stderr
+
+
 def test_script_finds_the_token_in_the_default_env_file_and_never_prints_it(tmp_path):
     home = _home_with_agy_token(tmp_path)
-    _env_file(tmp_path / "home", f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}")
+    _env_file(tmp_path / "home", f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}", "CLAUDE_TOKEN_EXPIRES=2099-01-01")
     claude = _fake_claude(tmp_path, json.dumps(TOKEN_STATUS))
     for args in ([], ["--json"]):
         proc = _run_script("--claude-bin", claude, "--home", home, *args)

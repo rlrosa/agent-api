@@ -1512,8 +1512,6 @@ class SessionManager:
                                 ),
                                 timeout=rem_timeout,
                             )
-                        if masked_events is not None:
-                            masked_events.flush()
                     except asyncio.TimeoutError:
                         err_msg = f"Turn execution timed out after {eff_timeout}s"
                         logger.error(f"Session {session_id} turn {turn_index} timed out")
@@ -1610,6 +1608,9 @@ class SessionManager:
                         live.status = "failed"
                         await self.close_session(session_id, reason="failed", error=err_msg, db_path=db_path)
                         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=err_msg)
+                    finally:
+                        if masked_events is not None:
+                            masked_events.flush()
 
                     response_text = result_data.get("response", "")
                     is_success = result_data.get("is_success", True)

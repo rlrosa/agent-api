@@ -202,7 +202,7 @@ The server is configured via environment variables.
 | `WORK_ROOT` | `/var/tmp/agent-api/jobs` | Directory for per-job isolated workspaces. |
 | `BWRAP_ENABLED` | `1` | Enable Bubblewrap OS sandboxing for `agy` and `claude` (1=true, 0=false). |
 | `CLAUDE_CODE_OAUTH_TOKEN` | *(Optional)* | Long-lived token from `claude setup-token`. When set, `claude` jobs and sessions use it instead of the host login, and no other agent receives it. A secret: see [doc/operations.md](doc/operations.md#claude-long-lived-token). |
-| `CLAUDE_TOKEN_EXPIRES` | *(Optional)* | Day that token ends (`YYYY-MM-DD`). Read only by `scripts/check-auth-expiry`. |
+| `CLAUDE_TOKEN_EXPIRES` | *(Optional)* | Day that token ends (`YYYY-MM-DD`). Read only by `scripts/check-auth-expiry`, which alerts when a token is set without it. |
 | `JOB_TIMEOUT` | `120` | Max job execution timeout in seconds. |
 | `MAX_CONCURRENT_JOBS` | `3` | Maximum worker concurrency for background jobs. |
 | `JOB_RETENTION` | `30d` | Retention window in days for automated purging of old terminal job and session records. |

@@ -10,7 +10,7 @@ that happens, so the operator can log in again by hand.
           expired, is missing, or has less than --warn-hours left (default 72).
           When the service's env file sets CLAUDE_CODE_OAUTH_TOKEN, jobs use that token and not
           the login, so the token is checked instead. The CLI reports no expiry date for it: the
-          date comes from CLAUDE_TOKEN_EXPIRES in the same file, if the operator recorded one.
+          date comes from CLAUDE_TOKEN_EXPIRES in the same file. ALERT when none is recorded.
   agy     agy keeps a refresh token on disk and reports no expiry date. ALERT only when
           no readable, non-empty token file is present.
 
@@ -190,8 +190,9 @@ def classify_claude_token(payload: Any, expires: str, now: dt.datetime, warn_hou
         return _result(agent, STATUS_UNKNOWN,
                        f"{CLAUDE_TOKEN_ENV} is set for agent-api, but claude would not use it ({shown})")
     if not expires:
-        return _result(agent, STATUS_OK,
-                       f"jobs use {CLAUDE_TOKEN_ENV}; no expiry date recorded in {CLAUDE_TOKEN_EXPIRES}")
+        return _result(agent, STATUS_UNKNOWN,
+                       f"jobs use {CLAUDE_TOKEN_ENV}, but the day it ends is not recorded; "
+                       f"set {CLAUDE_TOKEN_EXPIRES}=YYYY-MM-DD in the agent-api env file")
     try:
         day = dt.datetime.strptime(expires, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
     except ValueError:
@@ -346,6 +347,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="print one JSON object")
     args = parser.parse_args(argv)
 
+    if args.env_file and not os.path.exists(args.env_file):
+        parser.error("--env-file does not exist")
     report = run_checks(args.agents, resolve_claude_bin(args.claude_bin, args.home), args.home,
                         args.warn_hours,
                         env_file=args.env_file or os.path.join(args.home, ".config", "agent-api", "env"))

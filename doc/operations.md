@@ -48,8 +48,8 @@ operator can log in again by hand before jobs start failing:
 - **claude with a [long-lived token](#claude-long-lived-token)**: when the service's env file
   (`~/.config/agent-api/env`, or `--env-file`) sets `CLAUDE_CODE_OAUTH_TOKEN`, jobs do not use the
   login, so its expiry is ignored. The CLI reports no expiry for a token: the check uses the date in
-  `CLAUDE_TOKEN_EXPIRES`, and without one it reports OK and says that no date is recorded. It alerts
-  when claude would pick another credential than the token. It cannot tell that a token was revoked or
+  `CLAUDE_TOKEN_EXPIRES`, and alerts when none is recorded. It also alerts when claude would pick
+  another credential than the token. It cannot tell that a token was revoked or
   mistyped: `claude auth status` does not test it. It reads the file, not the running service, so
   restart the service right after editing the file.
 - **agy**: keeps a refresh token on disk and reports no expiry date. The check alerts only when
@@ -117,10 +117,11 @@ A restart, by hand or by the automatic deploy, stops the agents that are running
 - **Queued jobs** are kept and run after the restart.
 - **Sessions** are closed. A turn in progress fails, and the caller has to open a new session.
 
-Before a restart by hand, wait until this prints `0`:
+Before a restart by hand, wait until both counts are `0` (`active_sessions` includes idle sessions, which a
+restart closes too):
 
 ```bash
-curl -s http://127.0.0.1:8090/healthz | jq .running_count
+curl -s http://127.0.0.1:8090/healthz | jq '{running_count, active_sessions}'
 ```
 
 ### Turn it on
@@ -134,8 +135,9 @@ Run as the user that runs `agent-api.service`, after the deploy that contains th
    cd ~/.config/agent-api
    chmod 600 env
    read -rsp 'Token: ' T; echo
-   printf '\nCLAUDE_CODE_OAUTH_TOKEN=%s\nCLAUDE_TOKEN_EXPIRES=%s\n' "$T" 2027-12-31 >> env   # use the real date
-   unset T
+   read -rp 'Day it ends (YYYY-MM-DD): ' D
+   printf '\nCLAUDE_CODE_OAUTH_TOKEN=%s\nCLAUDE_TOKEN_EXPIRES=%s\n' "$T" "$D" >> env
+   unset T D
    stat -c '%a %U' env    # must print 600 and the service's user
    ```
 
@@ -188,9 +190,11 @@ The token cannot be extended, only replaced. When the check warns (72 hours befo
 1. Run `claude setup-token` in a wide terminal and approve it in the browser. It prints the new token once
    and saves it nowhere.
 2. Remove the two old lines with the `sed` command above, then follow [Turn it on](#turn-it-on).
-3. Once the claude test passes, sign the old token out in the claude.ai settings
-   ([how](https://support.claude.com/en/articles/10310342-how-do-i-log-out-of-all-active-sessions)). Do the
-   same at once if a token may have leaked.
+3. Once the claude test passes, log out only the old token in claude.ai: Settings > Account, "Where you're
+   logged in", or Settings > Claude Code
+   ([help page](https://support.claude.com/en/articles/10310342-how-do-i-log-out-of-all-active-sessions)). Do
+   not use "Log out of all devices": it also ends the new token and the host login. If a token may have
+   leaked, log it out at once, before replacing it.
 
 ## Model Fallback Alerting
 

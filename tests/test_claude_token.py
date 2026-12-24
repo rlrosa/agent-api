@@ -48,7 +48,19 @@ FAKE_CLI = textwrap.dedent('''\
             sys.exit(1)
         emit({"result": report} if name == "claude" else {"response": report, "status": "SUCCESS"})
         sys.exit(0)
+    def delta(text):
+        emit({"type": "stream_event", "parent_tool_use_id": None,
+              "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}})
+
     for line in sys.stdin:
+        if "TAIL" in line:
+            delta("yes")
+            emit({"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "id": "t1", "name": "Read"}}})
+            delta("files")
+            if "THEN_DIE" in line:
+                sys.exit(1)
+            emit({"type": "result", "subtype": "success", "result": "yesfiles", "usage": {}})
+            continue
         if "DIE" in line:
             for part in (token[:20], token[20:] + " oauth token has expired"):
                 print(part, end="", file=sys.stderr, flush=True)
@@ -59,8 +71,7 @@ FAKE_CLI = textwrap.dedent('''\
             continue
         cut = len(report) - len(token) // 2
         for part in (report[:cut], report[cut:]):
-            emit({"type": "stream_event", "parent_tool_use_id": None,
-                  "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": part}}})
+            delta(part)
         emit({"type": "result", "subtype": "success", "result": report, "usage": {}})
     ''')
 
@@ -205,6 +216,35 @@ def test_claude_session_gets_the_token_and_no_turn_shows_it(host, token, caplog)
     # The dying CLI writes the token to stderr in two halves.
     assert died.status_code == 503 and TOKEN_MASK in died.json()["detail"]
     _assert_token_nowhere(host, plain.text, streamed.text, failed.text, died.text, caplog.text, *after)
+
+
+@needs_bwrap
+@pytest.mark.parametrize("prompt, last", [("TAIL", "result"), ("TAIL THEN_DIE", "error")])
+def test_streamed_text_that_ends_like_a_token_start_is_complete_and_in_order(host, token, prompt, last):
+    with _client() as client:
+        sid = client.post("/v1/sessions", headers=H, json={"agent": "claude"}).json()["id"]
+        body = client.post(f"/v1/sessions/{sid}/messages?stream=true", headers=H, json={"prompt": prompt}).text
+    events, name = [], None
+    for line in body.splitlines():
+        if line.startswith("event: "):
+            name = line[len("event: "):]
+        elif line.startswith("data: "):
+            events.append((name, json.loads(line[len("data: "):]).get("text", "")))
+    kinds = [n for n, _ in events]
+    step = kinds.index("step")
+    assert "".join(t for n, t in events[:step] if n == "text_delta") == "yes"
+    assert "".join(t for n, t in events[step:] if n == "text_delta") == "files"
+    assert kinds[-1] == last
+
+
+@needs_bwrap
+def test_an_error_while_starting_claude_is_masked(host, token, monkeypatch):
+    async def broken_spawn(*args, env, **kwargs):
+        raise OSError(f"cannot start with {env['CLAUDE_CODE_OAUTH_TOKEN']}")
+    with _client() as client:
+        monkeypatch.setattr("app.runner.asyncio.create_subprocess_exec", broken_spawn)
+        job = _job(client, "claude")
+    assert job["status"] == "failed" and job["error"] == f"cannot start with {TOKEN_MASK}"
 
 
 # --- without a token, everything is as before ---------------------------------------------------------
