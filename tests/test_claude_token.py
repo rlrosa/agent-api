@@ -288,3 +288,9 @@ def test_token_split_at_any_size_is_masked_and_other_text_is_complete(token, siz
     stream = TokenMaskStream()
     pieces = [stream.feed(text[i:i + size]) for i in range(0, len(text), size)] + [stream.flush()]
     assert "".join(pieces) == text.replace(TOKEN, TOKEN_MASK)
+
+
+@pytest.mark.parametrize("cut", [17, 30, len(TOKEN) - 1])
+def test_a_token_cut_off_midway_is_masked(token, cut):
+    stream = TokenMaskStream()
+    assert stream.feed("key: " + TOKEN[:cut]) + stream.flush() == f"key: {TOKEN_MASK}"

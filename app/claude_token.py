@@ -10,6 +10,8 @@ from typing import Optional
 
 CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 TOKEN_MASK = "[REDACTED]"
+# Every token starts with a public prefix (`sk-ant-oat01-`); a cut-off token longer than this is secret.
+PUBLIC_PREFIX_CHARS = 16
 
 
 def claude_oauth_token() -> Optional[str]:
@@ -45,5 +47,6 @@ class TokenMaskStream:
         return text[: len(text) - keep]
 
     def flush(self) -> str:
+        """The held-back tail, now that nothing follows it. Masked if it is a token cut off midway."""
         held, self._held = self._held, ""
-        return held
+        return TOKEN_MASK if len(held) > PUBLIC_PREFIX_CHARS else held
