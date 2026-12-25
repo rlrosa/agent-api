@@ -94,7 +94,7 @@ def test_warning_window_is_configurable():
 def test_expiring_alert_text_is_stable_between_runs_and_says_what_to_do():
     # The host watchdog deduplicates alerts on their text: a "time left" in it would re-send
     # the alert every 15 minutes for three days.
-    expires = NOW + dt.timedelta(hours=41, minutes=5)
+    expires = NOW + dt.timedelta(hours=72 + 41, minutes=5)
     payload = _status(loginExpiresAt=_iso(expires))
     first = mod.classify_claude_status(payload, NOW, 72)
     later = mod.classify_claude_status(payload, NOW + dt.timedelta(hours=20, minutes=15), 72)
@@ -106,6 +106,16 @@ def test_expiring_alert_text_is_stable_between_runs_and_says_what_to_do():
     assert first["earliest_end_at"] == (expires - dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert "claude auth login" in first["detail"]
     assert first["seconds_remaining"] != later["seconds_remaining"]
+
+
+def test_once_the_login_may_have_ended_the_alert_says_now():
+    r = mod.classify_claude_status(_status(loginExpiresAt=_iso(NOW + dt.timedelta(hours=30))), NOW, 72)
+    assert r["status"] == "expiring_soon" and r["detail"].endswith("on the agent-api host now")
+
+
+def test_an_expired_login_still_reports_the_start_of_its_range():
+    r = mod.classify_claude_status(_status(loginExpiresAt="2026-12-19T00:00:00Z"), NOW, 72)
+    assert (r["status"], r["earliest_end_at"]) == ("expired", "2026-12-16T00:00:00Z")
 
 
 def test_ok_line_still_shows_time_left():
@@ -268,7 +278,7 @@ def test_without_a_token_the_script_reports_the_login(tmp_path, monkeypatch, lin
     earliest = (expires - dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
     when = f"login may end from {earliest}, {at} at the latest"
     expected = (f"OK claude: {when} (17d 20h left)" if code == 0 else
-                f'ALERT claude: {when}; run "claude auth login" on the agent-api host before {earliest}')
+                f'ALERT claude: {when}; run "claude auth login" on the agent-api host now')
     assert proc.returncode == code and proc.stdout.splitlines()[0] == expected
     env = {k for k in _called_env(tmp_path)["env"] if k not in ("PWD", "SHLVL", "_", "LC_CTYPE")}
     assert env == {"HOME", "PATH", "SSH_CONNECTION"}

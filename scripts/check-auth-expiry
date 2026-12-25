@@ -180,17 +180,17 @@ def _classify_expiry(what: str, expires: dt.datetime, now: dt.datetime, warn_hou
                      renew: str, range_hours: float = 0) -> Dict[str, Any]:
     """`expires` is the latest end; the credential may stop working up to `range_hours` earlier."""
     expires_at = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+    earliest_at = (expires - dt.timedelta(hours=range_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
     remaining = int((expires - now).total_seconds())
     if remaining <= 0:
         return _result("claude", STATUS_EXPIRED, f"{what} expired at {expires_at}; {renew}",
-                       expires_at, remaining)
+                       expires_at, remaining, earliest_at)
     to_earliest = remaining - int(range_hours * 3600)
-    earliest_at = (expires - dt.timedelta(hours=range_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
     when = f"may end from {earliest_at}, {expires_at} at the latest" if range_hours else f"expires {expires_at}"
     if to_earliest < warn_hours * 3600:
         # No "time left" here: it changes every run and would defeat text deduplication.
         return _result("claude", STATUS_EXPIRING,
-                       f"{what} {when}; {renew} before {earliest_at}",
+                       f"{what} {when}; {renew} " + (f"before {earliest_at}" if to_earliest > 0 else "now"),
                        expires_at, remaining, earliest_at)
     return _result("claude", STATUS_OK, f"{what} {when} ({_format_left(to_earliest)})",
                    expires_at, remaining, earliest_at)
@@ -376,8 +376,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="home whose logins are checked: claude's HOME and the agy token (default: $HOME)")
     which = parser.add_mutually_exclusive_group()
     which.add_argument("--env-file", default=None,
-                       help="env file of the service whose claude login is checked "
-                            "(default: agent-api's, <home>/.config/agent-api/env)")
+                       help="env file of another service, whose token is checked instead of the login "
+                            "agent-api's jobs use (default: <home>/.config/agent-api/env)")
     which.add_argument("--host-login", action="store_true",
                        help="check the host's claude login, which interactive sessions use, even when "
                             "the service has a token of its own")
@@ -385,7 +385,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.env_file is not None and not os.path.exists(args.env_file):
-        parser.error("--env-file does not exist")
+        parser.error(f"--env-file does not exist: {args.env_file!r}")
     env_file, env_label = os.path.join(args.home, ".config", "agent-api", "env"), SERVICE_ENV_LABEL
     if args.host_login:
         env_file = None
