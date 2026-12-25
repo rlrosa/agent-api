@@ -47,7 +47,8 @@ operator can log in again by hand before jobs start failing:
   has expired, when no one is logged in, or when less than 72 hours are left (`--warn-hours`).
   A login ends somewhere in a 3-day range and `loginExpiresAt` is the end of that range
   ([Claude Code docs](https://code.claude.com/docs/en/authentication)), so the time left is counted
-  to its start: the alert comes 6 days before `loginExpiresAt`.
+  to its start: the alert comes 6 days before `loginExpiresAt`. With `--json`, `earliest_end_at` is the
+  start of the range; `expires_at` and `seconds_remaining` are about its end.
 - **claude with a [long-lived token](#claude-long-lived-token)**: when the service's env file
   (`~/.config/agent-api/env`, or `--env-file`) sets `CLAUDE_CODE_OAUTH_TOKEN`, jobs do not use the
   login, so its expiry is ignored. The CLI reports no expiry for a token: the check uses the date in
@@ -58,7 +59,8 @@ operator can log in again by hand before jobs start failing:
 - **claude's host login next to a token**: with `--host-login` the check ignores the service's token and
   looks at the login on the host. Interactive sessions there use that login, not the token.
 - **another service's token**: `--env-file <path>` checks the token in that service's env file, with its
-  own `CLAUDE_TOKEN_EXPIRES`. The alert names that path.
+  own `CLAUDE_TOKEN_EXPIRES`. The alert names that path. A file without a token is an alert: the check
+  never falls back to the host login there.
 - **agy**: keeps a refresh token on disk and reports no expiry date. The check alerts only when
   no readable, non-empty token file is in `~/.gemini/antigravity-cli/`. Either file name
   counts (`antigravity-oauth-token-unified`, or agy 1.3.5's `antigravity-oauth-token`), so a stale

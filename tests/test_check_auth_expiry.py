@@ -101,7 +101,9 @@ def test_expiring_alert_text_is_stable_between_runs_and_says_what_to_do():
     assert first["status"] == later["status"] == "expiring_soon"
     assert first["detail"] == later["detail"]
     assert expires.strftime("%Y-%m-%dT%H:%M:%SZ") in first["detail"]
-    assert f"between {(expires - dt.timedelta(days=3)).strftime('%Y-%m-%d')} and" in first["detail"]
+    # The deadline to act on is the earliest end, not the latest.
+    assert first["detail"].endswith(f"before {first['earliest_end_at']}")
+    assert first["earliest_end_at"] == (expires - dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert "claude auth login" in first["detail"]
     assert first["seconds_remaining"] != later["seconds_remaining"]
 
@@ -263,9 +265,10 @@ def test_without_a_token_the_script_reports_the_login(tmp_path, monkeypatch, lin
     claude = _fake_claude(tmp_path, json.dumps(_status(loginExpiresAt=_iso(expires))))
     proc = _run_script("--claude-bin", claude, "--home", home)
     at = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
-    earliest = (expires - dt.timedelta(days=3)).strftime("%Y-%m-%d")
-    expected = (f"OK claude: login ends between {earliest} and {at} (17d 20h left)" if code == 0 else
-                f'ALERT claude: login ends between {earliest} and {at}, less than 72h away; run "claude auth login" on the agent-api host before then')
+    earliest = (expires - dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    when = f"login may end from {earliest}, {at} at the latest"
+    expected = (f"OK claude: {when} (17d 20h left)" if code == 0 else
+                f'ALERT claude: {when}; run "claude auth login" on the agent-api host before {earliest}')
     assert proc.returncode == code and proc.stdout.splitlines()[0] == expected
     env = {k for k in _called_env(tmp_path)["env"] if k not in ("PWD", "SHLVL", "_", "LC_CTYPE")}
     assert env == {"HOME", "PATH", "SSH_CONNECTION"}
@@ -301,7 +304,7 @@ def test_host_login_is_checked_even_when_the_service_has_a_token(tmp_path):
     expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=30)
     claude = _fake_claude(tmp_path, json.dumps(_status(loginExpiresAt=_iso(expires))))
     proc = _run_script("--claude-bin", claude, "--home", home, "--agents", "claude", "--host-login")
-    assert proc.returncode == 1 and proc.stdout.startswith("ALERT claude: login ends between ")
+    assert proc.returncode == 1 and proc.stdout.startswith("ALERT claude: login may end from ")
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in _called_env(tmp_path)["env"]
 
 
@@ -314,6 +317,42 @@ def test_another_services_token_is_checked_and_the_alert_names_its_env_file(tmp_
     proc = _run_script("--claude-bin", claude, "--home", home, "--agents", "claude", "--env-file", str(other))
     assert proc.returncode == 1 and str(other) in proc.stdout and "agent-api" not in proc.stdout
     assert TOKEN not in proc.stdout + proc.stderr
+
+
+def test_alert_text_is_stable_for_a_login_that_ends_at_midnight():
+    payload = _status(loginExpiresAt="2026-12-24T00:00:00.000Z")
+    texts = {mod.classify_claude_status(payload, NOW + dt.timedelta(microseconds=us), 72)["detail"]
+             for us in (0, 1, 500000, 999999)}
+    assert len(texts) == 1 and "before 2026-12-21T00:00:00Z" in texts.pop()
+
+
+@pytest.mark.parametrize("content", ["", "CLAUDE_CODE_OAUTH_TOKEN=\n", f"export CLAUDE_CODE_OAUTH_TOKEN={TOKEN}\n"])
+def test_a_named_env_file_without_a_token_is_an_alert_not_the_host_login(tmp_path, content):
+    other = tmp_path / "watchers.env"
+    other.write_text(content)
+    good = _status(loginExpiresAt=_iso(dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=30)))
+    proc = _run_script("--claude-bin", _fake_claude(tmp_path, json.dumps(good)), "--home", str(tmp_path),
+                       "--agents", "claude", "--env-file", str(other))
+    assert proc.returncode == 1 and str(other) in proc.stdout and TOKEN not in proc.stdout
+
+
+def test_an_api_key_in_another_services_file_is_seen_because_it_outranks_the_token(tmp_path):
+    other = tmp_path / "watchers.env"
+    other.write_text(f"CLAUDE_CODE_OAUTH_TOKEN={TOKEN}\nCLAUDE_TOKEN_EXPIRES=2099-01-01\nANTHROPIC_API_KEY=made-up\nX=1\n")
+    claude = _fake_claude(tmp_path, json.dumps({"loggedIn": True, "authMethod": "api_key"}))
+    proc = _run_script("--claude-bin", claude, "--home", str(tmp_path), "--agents", "claude", "--env-file", str(other))
+    assert proc.returncode == 1 and "api_key" in proc.stdout and "made-up" not in proc.stdout
+    env = _called_env(tmp_path)["env"]
+    assert env["ANTHROPIC_API_KEY"] == "made-up" and "X" not in env
+
+
+def test_a_bad_date_names_the_file_it_is_in():
+    r = mod.classify_claude_token(TOKEN_STATUS, "soon", NOW, 72, "/etc/watchers.env")
+    assert r["status"] == "unknown" and "/etc/watchers.env" in r["detail"]
+
+
+def test_an_empty_env_file_path_is_an_error(tmp_path):
+    assert _run_script("--home", str(tmp_path), "--env-file", "").returncode == 2
 
 
 def test_host_login_and_env_file_exclude_each_other(tmp_path):
@@ -383,7 +422,7 @@ def test_script_exits_zero_when_every_login_is_healthy(tmp_path):
     proc = _run_script("--claude-bin", claude, "--home", _home_with_agy_token(tmp_path))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     lines = proc.stdout.splitlines()
-    assert lines[0].startswith("OK claude: login ends between ")
+    assert lines[0].startswith("OK claude: login may end from ")
     assert lines[1].startswith("OK agy: ")
 
 
